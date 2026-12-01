@@ -190,6 +190,82 @@ def wait_task(client: Client, task_id: str, timeout: float = 900, label: str = "
     raise SystemExit(f"等待任务 {task_id} 超时（最后状态 {last_state or '无记录'}）")
 
 
+def probe_runtime(data: Path) -> None:
+    """打印随包原生程序的加载细节，便于定位重定位后的动态链接问题。"""
+    rt = data / "runtime" / "rootfs"
+    ldso = next(
+        (
+            p
+            for p in (
+                rt / "usr/lib64/ld-linux-x86-64.so.2",
+                rt / "lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+                rt / "lib64/ld-linux-x86-64.so.2",
+                rt / "lib/ld-linux-x86-64.so.2",
+            )
+            if p.exists()
+        ),
+        None,
+    )
+    libs = ":".join(
+        str(rt / d) for d in ("usr/lib/x86_64-linux-gnu", "lib/x86_64-linux-gnu", "lib", "usr/local/lib")
+    )
+    log(f"运行时探针：ldso={ldso}")
+    shim = data / "bin" / "unpaper"
+    if shim.exists():
+        log(f"运行时探针：shim 内容 {shim.read_text(errors='replace').strip()[:300]}")
+    for name, path in (
+        ("unpaper", rt / "usr/bin/unpaper"),
+        ("tesseract", rt / "usr/bin/tesseract"),
+        ("gs", rt / "usr/bin/gs"),
+    ):
+        if not path.exists():
+            log(f"运行时探针：缺少 {name}")
+            continue
+        info = subprocess.run(["file", "-L", "-b", str(path)], capture_output=True, text=True)
+        log(f"运行时探针：{name} {info.stdout.strip()}")
+        if ldso:
+            listed = subprocess.run(
+                [str(ldso), "--library-path", libs, "--list", str(path)],
+                capture_output=True,
+                text=True,
+            )
+            for line in (listed.stdout + listed.stderr).splitlines()[:16]:
+                log(f"运行时探针 {name} --list| {line}")
+            run = subprocess.run(
+                [str(ldso), "--library-path", libs, str(path), "--version"],
+                capture_output=True,
+                text=True,
+            )
+            log(
+                f"运行时探针 {name} --version rc={run.returncode} "
+                f"{(run.stdout + run.stderr).strip()[:400]}",
+            )
+            if name == "unpaper":
+                inhibited = subprocess.run(
+                    [str(ldso), "--inhibit-cache", "--library-path", libs, str(path), "--version"],
+                    capture_output=True,
+                    text=True,
+                )
+                log(
+                    f"运行时探针 unpaper --inhibit-cache rc={inhibited.returncode} "
+                    f"{(inhibited.stdout + inhibited.stderr).strip()[:400]}",
+                )
+                shim_run = subprocess.run(
+                    [str(shim), "--version"],
+                    capture_output=True,
+                    text=True,
+                    env={
+                        **os.environ,
+                        "PATH": f"{data / 'bin'}:{rt / 'usr/local/bin'}:{rt / 'usr/bin'}:/usr/local/bin:/usr/bin:/bin",
+                        "LD_LIBRARY_PATH": libs,
+                    },
+                )
+                log(
+                    f"运行时探针 shim unpaper --version rc={shim_run.returncode} "
+                    f"{(shim_run.stdout + shim_run.stderr).strip()[:400]}",
+                )
+
+
 def dump_logs(data: Path) -> None:
     """把运行日志复制到仓库内目录（CI artifact 只允许工作区内路径），并打印末尾。"""
     out = ROOT / ".e2e-logs"
@@ -263,6 +339,7 @@ def main() -> int:
         info = wait_ready(sock)
         timings["boot"] = round(time.time() - t0, 1)
         log(f"后端就绪，用时 {timings['boot']} 秒；内部阶段 {info.get('timings')}")
+        probe_runtime(data)
 
         client = Client(sock)
 

@@ -234,7 +234,8 @@ function loaderPath(): string {
 function wrap(bin: string, args: string[]): string[] {
   const ldso = loaderPath()
   if (!ldso) return [bin, ...args]
-  return [ldso, "--library-path", libPath(), bin, ...args]
+  // --inhibit-cache：不读宿主 /etc/ld.so.cache，避免宿主库混进随包运行时
+  return [ldso, "--inhibit-cache", "--library-path", libPath(), bin, ...args]
 }
 
 function secretKey(): string {
@@ -330,7 +331,7 @@ function installShims() {
         continue
       }
       if (!isElf) continue
-      const script = `#!/bin/sh\nexec "${ldso}" --library-path "${libs}" "${target}" "$@"\n`
+      const script = `#!/bin/sh\nexec "${ldso}" --inhibit-cache --library-path "${libs}" "${target}" "$@"\n`
       writeFileSync(join(dir, name), script, { mode: 0o755 })
     }
   }
