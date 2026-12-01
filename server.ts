@@ -547,6 +547,20 @@ async function boot() {
   }
 }
 
+function capture(cmd: string[], timeoutMs: number): Promise<string> {
+  return new Promise((resolve) => {
+    let out = ""
+    const child = spawn(cmd[0], cmd.slice(1), { cwd: DJANGO_CWD, env: baseEnv() })
+    child.stdout?.on("data", (b) => (out += b.toString()))
+    child.stderr?.on("data", (b) => (out += b.toString()))
+    const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs)
+    child.on("exit", () => {
+      clearTimeout(timer)
+      resolve(out)
+    })
+  })
+}
+
 function waitForPath(path: string, timeoutMs: number): Promise<void> {
   return new Promise((resolve, reject) => {
     const started = Date.now()
