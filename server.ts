@@ -373,7 +373,7 @@ async function boot() {
         "--save", "",
         "--appendonly", "no",
       ],
-      env: {},
+      env: baseEnv(),
       cwd: DIRS.redis,
       restarts: 0,
       lastStart: 0,
@@ -680,12 +680,22 @@ const ACTION_SCHEMA = {
   resources: "GET /__paperless/actions/resources 列出收件箱文件与可用的 resource_id",
 }
 
-async function djangoApi(token: string, method: string, path: string, payload?: unknown): Promise<{ status: number; body: any }> {
-  const headers: Record<string, string> = {
-    host: "acde.local",
-    accept: "application/json",
-    authorization: token,
-  }
+interface ActionAuth {
+  token?: string
+  cookie?: string
+  csrf?: string
+}
+
+function authHeaders(auth: ActionAuth): Record<string, string> {
+  const headers: Record<string, string> = { host: "acde.local", accept: "application/json" }
+  if (auth.token) headers.authorization = auth.token
+  if (auth.cookie) headers.cookie = auth.cookie
+  if (auth.csrf) headers["x-csrftoken"] = auth.csrf
+  return headers
+}
+
+async function djangoApi(auth: ActionAuth, method: string, path: string, payload?: unknown): Promise<{ status: number; body: any }> {
+  const headers = authHeaders(auth)
   let body: BodyInit | undefined
   if (payload !== undefined) {
     headers["content-type"] = "application/json"
@@ -702,13 +712,15 @@ async function djangoApi(token: string, method: string, path: string, payload?: 
   return { status: res.status, body: parsed }
 }
 
-async function uploadToDjango(token: string, filename: string, content: Uint8Array): Promise<{ status: number; body: any }> {
+async function uploadToDjango(auth: ActionAuth, filename: string, content: Uint8Array): Promise<{ status: number; body: any }> {
   const form = new FormData()
   form.append("document", new Blob([content], { type: "application/pdf" }), filename)
   form.append("from_webui", "false")
+  const headers = authHeaders(auth)
+  delete headers.accept
   const res = await fetch(`http://127.0.0.1:${state.djangoPort}/api/documents/post_document/`, {
     method: "POST",
-    headers: { host: "acde.local", authorization: token },
+    headers,
     body: form,
   })
   const text = await res.text()
@@ -722,9 +734,13 @@ async function uploadToDjango(token: string, filename: string, content: Uint8Arr
 }
 
 async function handleAction(req: Request, url: URL): Promise<Response> {
-  const token = req.headers.get("authorization") || ""
-  if (!token) {
-    return Response.json({ error: "缺少 Authorization: Token <token>" }, { status: 401 })
+  const auth: ActionAuth = {
+    token: req.headers.get("authorization") || undefined,
+    cookie: req.headers.get("cookie") || undefined,
+    csrf: req.headers.get("x-csrftoken") || undefined,
+  }
+  if (!auth.token && !auth.cookie) {
+    return Response.json({ error: "需要 Authorization: Token <token>，或已登录的会话 Cookie" }, { status: 401 })
   }
   if (url.pathname === "/__paperless/actions" || url.pathname === "/__paperless/actions/") {
     return Response.json(ACTION_SCHEMA)
@@ -758,7 +774,7 @@ async function handleAction(req: Request, url: URL): Promise<Response> {
   if (name === "search_documents") {
     const query = String(payload.query || "")
     const size = Number(payload.page_size || 25)
-    const res = await djangoApi(token, "GET", `/api/documents/?query=${encodeURIComponent(query)}&page_size=${size}`)
+    const res = await djangoApi(auth, "GET", `/api/documents/?query=${encodeURIComponent(query)}&page_size=${size}`)
     if (res.status !== 200) return Response.json(res.body, { status: res.status })
     return Response.json({
       count: res.body?.count ?? 0,
@@ -781,7 +797,7 @@ async function handleAction(req: Request, url: URL): Promise<Response> {
     const path = join(INBOX, id)
     if (!existsSync(path)) return Response.json({ error: `收件箱中没有 ${id}` }, { status: 404 })
     const content = readFileSync(path)
-    const res = await uploadToDjango(token, id, new Uint8Array(content))
+    const res = await uploadToDjango(auth, id, new Uint8Array(content))
     return Response.json({ resource_id: id, task_id: res.body, accepted: res.status === 200 || res.status === 201 }, {
       status: res.status,
     })
@@ -795,7 +811,7 @@ async function handleAction(req: Request, url: URL): Promise<Response> {
       if (payload[key] !== undefined) body[key] = payload[key]
     }
     if (!Object.keys(body).length) return Response.json({ error: "没有要修改的字段" }, { status: 400 })
-    const res = await djangoApi(token, "PATCH", `/api/documents/${documentId}/`, body)
+    const res = await djangoApi(auth, "PATCH", `/api/documents/${documentId}/`, body)
     return Response.json(res.body, { status: res.status })
   }
 
@@ -804,7 +820,7 @@ async function handleAction(req: Request, url: URL): Promise<Response> {
     const match = String(payload.match || "").trim()
     if (!tagName) return Response.json({ error: "name 必填" }, { status: 400 })
     const algorithm = MATCHING_ALGORITHMS[String(payload.algorithm || "any")] ?? 1
-    const res = await djangoApi(token, "POST", "/api/tags/", {
+    const res = await djangoApi(auth, "POST", "/api/tags/", {
       name: tagName,
       matching_algorithm: algorithm,
       match,

@@ -345,6 +345,39 @@ def main() -> int:
             raise SystemExit("不匹配文件被误贴标签")
         log("不匹配文件未误贴 ✓")
 
+        # 8.5) 可调用动作（actions）：资源发现 → 搜索 → 建规则 → 导入 → 改元数据
+        inbox = data / "inbox"
+        inbox.mkdir(exist_ok=True)
+        shutil.copyfile(ROOT / "test-data" / "scan-01-marker.pdf", inbox / "resource-001.pdf")
+
+        def action(name: str, payload: dict):
+            status, _, raw = client.request(
+                "POST",
+                f"/__paperless/actions/{name}",
+                json.dumps(payload).encode(),
+                {"Content-Type": "application/json", "X-CSRFToken": client.csrf, "Referer": "http://acde.local/"},
+            )
+            return status, (json.loads(raw) if raw else None)
+
+        status, _, raw = client.request("GET", "/__paperless/actions/resources")
+        resources = json.loads(raw).get("resources", [])
+        if not any(r["resource_id"] == "resource-001.pdf" for r in resources):
+            raise SystemExit("动作 resources 未发现收件箱文件")
+        status, found = action("search_documents", {"query": MARKER})
+        if status != 200 or found.get("count", 0) < 1:
+            raise SystemExit(f"动作 search_documents 失败：{status} {found}")
+        status, created = action("create_tag_rule", {"name": "动作规则", "match": "MEMO-9915", "algorithm": "any"})
+        if status not in (200, 201):
+            raise SystemExit(f"动作 create_tag_rule 失败：{status} {created}")
+        status, imported = action("import_scanned_document", {"resource_id": "resource-001.pdf"})
+        if status not in (200, 201) or not imported.get("accepted"):
+            raise SystemExit(f"动作 import_scanned_document 失败：{status} {imported}")
+        wait_task(client, imported["task_id"])
+        status, patched = action("set_document_metadata", {"document_id": doc_id, "tags": [tag["id"], rule_tag["id"]]})
+        if status != 200:
+            raise SystemExit(f"动作 set_document_metadata 失败：{status} {patched}")
+        log("actions：resources/search/rule/import/metadata 均可调用 ✓")
+
         results = {
             "document_id": doc_id,
             "matched_document_id": matched_id,
@@ -376,7 +409,7 @@ def main() -> int:
         if after.get("count", 0) < 1:
             raise SystemExit("重启后搜索不到文档")
         _, detail = api(client, "GET", f"/api/documents/{doc_id}/")
-        if detail["tags"] != [tag["id"]] or detail["correspondent"] != corr["id"]:
+        if tag["id"] not in detail["tags"] or detail["correspondent"] != corr["id"]:
             raise SystemExit("重启后元数据丢失")
         log("重启后搜索与元数据保持 ✓")
 
