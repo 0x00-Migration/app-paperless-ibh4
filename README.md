@@ -32,8 +32,22 @@ Star Hunter 比赛作品 · 参赛账号 `ibh4` · 应用 ID `paperless` · 目�
 - `acde.config.jsonc`：Dopame 应用清单（`entry` 为 `/`，页面由后端渲染）。
 - `scripts/e2e-linux.py`：linux/amd64 端到端验收。
 
-所有路径适配都通过环境变量完成（`PYTHONHOME`、`LD_LIBRARY_PATH`、`PAPERLESS_STATICDIR`、
-`TESSDATA_PREFIX`、`GS_LIB`、`FONTCONFIG_PATH` 等），没有就地改上游文件。
+所有路径适配都通过环境变量完成（`PYTHONHOME`、`PAPERLESS_STATICDIR`、`TESSDATA_PREFIX`、
+`GS_LIB`、`FONTCONFIG_PATH`、`MAGIC` 等），没有就地改上游文件。
+
+重定位的关键处理（都由 Bun 后端在启动时完成）：
+
+- **动态加载器**：所有随包 ELF 都用镜像自带的 `ld-linux-x86-64.so.2` 加
+  `--inhibit-cache --library-path <rootfs 库目录>` 启动，绝不使用宿主 loader；
+  `ocrmypdf` 按名字调用的 `tesseract`/`gs`/`unpaper` 由 `<数据目录>/bin` 下的同名垫片转发。
+- **不导出 `LD_LIBRARY_PATH`**：垫片是 `#!/bin/sh` 脚本，若全局设置该变量，宿主的
+  `/bin/sh` 会先加载随包 glibc 并以 `stack smashing` 崩溃（实测）。
+- **语言数据**：上游镜像没有设置 `TESSDATA_PREFIX`（依赖编译期绝对路径），重定位后
+  指向 `<rootfs>/usr/share/tesseract-ocr/5/tessdata`。
+- **Ghostscript**：`GS_LIB` 指向 `<rootfs>/usr/share/ghostscript/10.05.1/{Resource/Init,lib,...}`
+  （只认版本号目录，避免误选 `fonts/`）。
+- **OCR 输出**：`PAPERLESS_OCR_OUTPUT_TYPE=pdf`，输出可搜索 PDF，避免把 OCR 主链路
+  绑定到 PDF/A 转换；Ghostscript PDF/A 在本运行时也可用（构建探针实测 rc=0）。
 
 ## 3. 随包服务与通信方式
 
@@ -52,7 +66,8 @@ Bun 后端（acde 私有 Unix socket）
 - 媒体、消费目录、导出目录、临时目录：`<数据目录>/{media,consume,export,tmp}`。
 - 密钥：`<数据目录>/secret_key`（首次启动随机生成，权限 600）。
 - 评审机不需要 Python、Redis、Tesseract、Ghostscript 或任何 OCR 工具，全部随包；
-  OCR 完全离线（Tesseract `eng` 语言包随包）。
+  OCR 完全离线（Tesseract 5.5.0，`eng` 语言包随包；镜像内还带有 deu/fra/spa/ita/osd）。
+- 单用户、SQLite、一个 Celery worker（`--concurrency 1`），一次处理一份文档。
 
 ## 4. 现场安装服务
 
@@ -113,19 +128,40 @@ acdev 0.1.3 的清单 schema **没有** `actions`/`acde:actions` 字段（已核
 
 | 项目 | 结果 |
 | --- | --- |
-| 构建（ubuntu-24.04 x86_64，GitHub Actions） | 通过；`acdev check` / `acdev build` 成功 |
-| linux/amd64 端到端（上传→OCR→搜索→元数据→规则→重启） | 见下方 E2E 结果 |
-| 安装包大小 | `.acde` 773 MB（Actions 产物 zip 767 MB） |
-| 首次启动用时 | 待填 |
-| 单页 OCR 耗时 | 待填 |
-| macOS 调试 | 仅验证 Bun 后端与错误页；随包运行时是 linux/amd64，未做完整窗口测试 |
+| 构建（ubuntu-24.04 x86_64，GitHub Actions） | 通过；`acdev check --platform linux` / `acdev build` 成功 |
+| linux/amd64 端到端（上传→OCR→搜索→元数据→规则→actions→重启） | **通过**，提交 `59e07aa` |
+| 安装包大小 | `.acde` 1018 MB（Actions 产物 zip 1,061,584,776 字节 ≈ 1.01 GB） |
+| 首次启动用时（空数据目录） | **51.0 秒**（解包 18.7s / Redis 19.0s / 迁移 30.4s / 索引 35.2s / Web 44.8s / worker 50.8s） |
+| 单页 OCR 耗时 | **6.3 秒**（第一份），第二份 8.1 秒（含规则匹配） |
+| Actions 产物 | `package-59e07aa...`，见 CI 链接 |
+| macOS 调试 | 未做窗口实测；仅在 macOS 上完成 `acdev check --platform linux`、Bun 构建与脚本校验 |
 | Dopame 实际窗口测试 | **未实测**（本机无 QEMU/容器运行时，详见第 9 节） |
 
-E2E 输出示例（`scripts/e2e-linux.py`）：
+E2E 实测输出（`scripts/e2e-linux.py`，GitHub Actions `ubuntu-24.04` x86_64）：
 
 ```
-（待填）
+[e2e] 后端就绪，用时 51.0 秒；内部阶段 {'runtime': 18703, 'redis': 18975, 'migrate': 30367, 'index': 35234, 'web': 44829, 'worker': 50838, 'ready': 50838}
+[e2e] 管理员已创建
+[e2e] 管理员登录成功
+[e2e] 退出并重新登录成功 ✓
+[e2e] 上传前搜索 = 0 ✓
+[e2e] 已上传，任务 280b7bcc-581e-4d81-b430-b50f270ce0c5
+[e2e] 任务 280b7bcc 状态 pending（scan-01-marker）→ started → success
+[e2e] OCR 任务完成，用时 6.3 秒
+[e2e] 搜索命中文档 1，正文含 ZORBLAX-7731 ✓
+[e2e] 元数据保存成功 ✓
+[e2e] 任务 52ed7c20（scan-02-match）success
+[e2e] 规则命中，自动贴上 归档-自动，且可被正文搜索 ✓
+[e2e] 任务 41a8cd12（scan-03-nomatch）success
+[e2e] 不匹配文件未误贴 ✓
+[e2e] actions：resources/search/rule/import/metadata 均可调用 ✓
+[e2e] 重启后搜索与元数据保持 ✓
+E2E_RESULT {"document_id": 1, "matched_document_id": 2, "nomatch_document_id": 3, "timings": {"boot": 51.0, "ocr_marker": 6.3, "ocr_match": 8.1}}
 ```
+
+CI：
+- 构建与检查：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46706317811
+- linux/amd64 端到端：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46706317932
 
 ## 9. 已知限制与未验证事项
 
@@ -133,10 +169,18 @@ E2E 输出示例（`scripts/e2e-linux.py`）：
   且需要管理员密码才能安装；UTM 自带的 QEMU 以 XPC 服务形式运行，不能作为独立
   `qemu-system-x86_64` 使用。因此改用 GitHub Actions 的 Ubuntu 24.04 x86_64 做真实
   linux/amd64 集成测试；窗口层、多窗口行为未在 Dopame 上验证。
-- macOS 上 `acdev dev` 只能验证后端与错误页：随包运行时是 x86_64 Linux，无法在 macOS 执行。
-- OCR 语言默认仅 `eng`；其他语言需在 `PAPERLESS_OCR_LANGUAGE` 指定并另带语言包。
+- **macOS 未实测**：随包运行时是 x86_64 Linux，无法在 macOS 执行；本机只做了
+  `acdev check --platform linux`、Bun 构建与脚本语法检查。E2E 用 `bun --preload
+  acde-listen.js` 模拟 Dopame 的私有 Unix socket 启动方式。
+- OCR 语言默认 `eng`；镜像内另有 deu/fra/spa/ita/osd，其他语言需在
+  `PAPERLESS_OCR_LANGUAGE` 指定并另带语言包。
+- OCR 输出类型固定为 `pdf`（可搜索 PDF）。PDF/A 转换不是核心验收项；
+  Ghostscript 随包且探针可成功执行 PDF/A，但主链路不依赖它。
 - 未验收多用户、邮件收取、AI 向量检索等上游可选功能。
-- acdev 0.1.3 无 actions schema，平台级动作调用通路未验证（见第 7 节）。
+- acdev 0.1.3 无 actions schema，平台级动作调用通路未验证（见第 7 节）；
+  actions 已在真实登录会话下按同源 HTTP 接口逐项验证。
+- 未在 Dopame 实机上验证窗口尺寸/多窗口/关窗重启；`SIGTERM` 子进程收尾与
+  重启持久化已在 linux/amd64 E2E 中验证。
 
 ## 10. 构建与复现
 

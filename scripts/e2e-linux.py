@@ -439,6 +439,21 @@ def main() -> int:
             raise SystemExit(f"登录失败：HTTP {status} -> {headers.get('location')} {body[:200]!r}")
         log("管理员登录成功")
 
+        # 2b) 退出并重新登录
+        api(client, "POST", "/accounts/logout/")
+        status, _ = api(client, "GET", "/api/documents/")
+        if status not in (401, 403):
+            raise SystemExit(f"退出后仍可访问 API：HTTP {status}")
+        client.request("GET", "/accounts/login/")
+        status, headers, body = form(
+            client,
+            "/accounts/login/",
+            {"login": "admin", "password": password, "csrfmiddlewaretoken": client.csrf, "next": "/dashboard"},
+        )
+        if status not in (302, 303) or "/accounts/login" in headers.get("location", ""):
+            raise SystemExit(f"退出后重新登录失败：HTTP {status} -> {headers.get('location')}")
+        log("退出并重新登录成功 ✓")
+
         # 3) 上传前搜索唯一词，应为 0
         before = search(client, MARKER)
         if before.get("count", 0) != 0:
