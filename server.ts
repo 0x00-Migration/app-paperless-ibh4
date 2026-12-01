@@ -216,11 +216,13 @@ function baseEnv(): Record<string, string> {
   const py = pythonBin()
   const tessdata = detect("usr/share/tesseract-ocr")
   const gs = detect("usr/share/ghostscript")
+  // 系统库放前面：Debian 的 redis/gs/tesseract 必须用镜像自带的 libssl 等；
+  // 随包 Python 的扩展通过其自身 RPATH 找 usr/local/lib，不依赖这里的顺序。
   const libPath = [
-    join(RT, "usr/local/lib"),
     join(RT, "usr/lib/x86_64-linux-gnu"),
     join(RT, "lib/x86_64-linux-gnu"),
     join(RT, "lib"),
+    join(RT, "usr/local/lib"),
   ].join(":")
   const env: Record<string, string> = {
     ...(process.env as Record<string, string>),
