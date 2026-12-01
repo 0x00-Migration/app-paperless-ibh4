@@ -257,7 +257,6 @@ def probe_runtime(data: Path) -> None:
                     env={
                         **os.environ,
                         "PATH": f"{data / 'bin'}:{rt / 'usr/local/bin'}:{rt / 'usr/bin'}:/usr/local/bin:/usr/bin:/bin",
-                        "LD_LIBRARY_PATH": libs,
                     },
                 )
                 log(

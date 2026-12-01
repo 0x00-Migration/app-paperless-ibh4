@@ -261,7 +261,6 @@ function baseEnv(): Record<string, string> {
     LANG: "C.UTF-8",
     LC_ALL: "C.UTF-8",
     PATH: `${join(DATA, "bin")}:${join(RT, "usr/local/bin")}:${join(RT, "usr/bin")}:${join(RT, "bin")}:/usr/local/bin:/usr/bin:/bin`,
-    LD_LIBRARY_PATH: libPath(),
     PYTHONHOME: join(RT, "usr/local"),
     PYTHONPATH: join(RT, "usr/src/paperless/src"),
     PYTHONUNBUFFERED: "1",
@@ -296,6 +295,9 @@ function baseEnv(): Record<string, string> {
       `${RT}/usr/share/fonts`,
     ].join(":")
   }
+  // 不能全局导出 LD_LIBRARY_PATH：垫片是 #!/bin/sh 脚本，宿主的 /bin/sh 会先
+  // 加载随包 glibc 而崩溃。随包库只通过加载器的 --library-path 传入。
+  delete env.LD_LIBRARY_PATH
   delete env.PAPERLESS_DBHOST
   delete env.PAPERLESS_DBPORT
   delete env.PAPERLESS_DBUSER
@@ -331,7 +333,8 @@ function installShims() {
         continue
       }
       if (!isElf) continue
-      const script = `#!/bin/sh\nexec "${ldso}" --inhibit-cache --library-path "${libs}" "${target}" "$@"\n`
+      const script =
+        `#!/bin/sh\nunset LD_LIBRARY_PATH\nexec "${ldso}" --inhibit-cache --library-path "${libs}" "${target}" "$@"\n`
       writeFileSync(join(dir, name), script, { mode: 0o755 })
     }
   }
