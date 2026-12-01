@@ -5,7 +5,7 @@
   "type": "app",
   "id": "paperless",
   "label": "Paperless 文档归档",
-  "icon": "book",
+  "icon": "icon.svg",
   "entry": "/",
   "size": [1440, 900],
   "heapMb": 1024,

@@ -30,6 +30,18 @@ jobs:
           echo "$HOME/.acdev/bin" >> "$GITHUB_PATH"
       - run: acdev --version
       - run: bun install --frozen-lockfile
+      - name: Cache linux/amd64 runtime
+        uses: actions/cache@v4
+        with:
+          path: |
+            .cache/runtime/blobs
+            public/runtime/rootfs.tar.gz
+            public/runtime/manifest.json
+          key: paperless-runtime-${{ hashFiles('scripts/fetch-runtime.py') }}
+      - name: Build linux/amd64 runtime
+        run: |
+          python3 -m pip install --break-system-packages zstandard
+          python3 scripts/fetch-runtime.py
       - run: acdev check --platform linux
       - run: acdev build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

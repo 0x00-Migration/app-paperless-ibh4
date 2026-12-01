@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""linux/amd64 端到端验收。
+
+在真实 Linux x86_64 上：解包运行时 → 启动 Bun 后端 → 创建管理员 → 登录 →
+上传图片型扫描 PDF → 等待 OCR → 搜索唯一词 → 改元数据 → 建匹配规则 → 再导入。
+
+用法：python3 scripts/e2e-linux.py [--package .acde] [--data DIR] [--keep]
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import os
+import platform
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.parse
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+MARKER = "ZORBLAX-7731"
+RULE_WORD = "INVOICE-ARCHIVE"
+NOMATCH_WORD = "MEMO-9915"
+
+
+def log(msg: str) -> None:
+    print(f"[e2e] {msg}", flush=True)
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, sock_path: str, timeout: float = 180):
+        super().__init__("localhost", timeout=timeout)
+        self.sock_path = sock_path
+
+    def connect(self) -> None:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        s.connect(self.sock_path)
+        self.sock = s
+
+
+class Client:
+    def __init__(self, sock: str):
+        self.sock = sock
+        self.cookies: dict[str, str] = {}
+
+    def request(self, method: str, path: str, body: bytes | None = None, headers: dict | None = None):
+        hdrs = dict(headers or {})
+        hdrs.setdefault("Host", "acde.local")
+        if self.cookies:
+            hdrs["Cookie"] = "; ".join(f"{k}={v}" for k, v in self.cookies.items())
+        conn = UnixHTTPConnection(self.sock)
+        conn.request(method, path, body=body, headers=hdrs)
+        resp = conn.getresponse()
+        data = resp.read()
+        for key, value in resp.getheaders():
+            if key.lower() == "set-cookie":
+                pair = value.split(";", 1)[0]
+                name, _, val = pair.partition("=")
+                self.cookies[name.strip()] = val.strip()
+        status = resp.status
+        headers_out = {k.lower(): v for k, v in resp.getheaders()}
+        conn.close()
+        return status, headers_out, data
+
+    @property
+    def csrf(self) -> str:
+        return self.cookies.get("csrftoken", "")
+
+
+def wait_ready(sock: str, timeout: float = 1800) -> dict:
+    started = time.time()
+    last = ""
+    while time.time() - started < timeout:
+        try:
+            status, _, data = Client(sock).request("GET", "/__paperless/status")
+            if status == 200:
+                info = json.loads(data)
+                last = f"{info.get('phase')}: {info.get('message')}"
+                if info.get("phase") == "ready":
+                    return info
+                if info.get("phase") == "error":
+                    raise SystemExit(f"后端启动失败：{info.get('error')}\n" + "\n".join(info.get("logs", [])[-20:]))
+        except (FileNotFoundError, ConnectionRefusedError, socket.error):
+            pass
+        time.sleep(1)
+    raise SystemExit(f"等待后端就绪超时（最后状态 {last}）")
+
+
+def form(client: Client, path: str, fields: dict) -> tuple[int, dict, bytes]:
+    body = urllib.parse.urlencode(fields).encode()
+    return client.request(
+        "POST",
+        path,
+        body,
+        {"Content-Type": "application/x-www-form-urlencoded", "Referer": "http://acde.local/"},
+    )
+
+
+def multipart(fields: dict, files: dict) -> tuple[bytes, str]:
+    boundary = "----paperless" + uuid.uuid4().hex
+    chunks: list[bytes] = []
+    for key, value in fields.items():
+        chunks.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode()
+        )
+    for key, (filename, content, ctype) in files.items():
+        chunks.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"; filename="{filename}"\r\n'
+            f"Content-Type: {ctype}\r\n\r\n".encode()
+            + content
+            + b"\r\n"
+        )
+    chunks.append(f"--{boundary}--\r\n".encode())
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
+def api(client: Client, method: str, path: str, payload: dict | None = None, files: dict | None = None):
+    headers = {"Referer": "http://acde.local/", "Accept": "application/json"}
+    if method in ("POST", "PATCH", "PUT", "DELETE"):
+        headers["X-CSRFToken"] = client.csrf
+    if files is not None:
+        body, ctype = multipart(payload or {}, files)
+        headers["Content-Type"] = ctype
+    elif payload is not None:
+        body = json.dumps(payload).encode()
+        headers["Content-Type"] = "application/json"
+    else:
+        body = None
+    status, _, data = client.request(method, path, body, headers)
+    try:
+        parsed = json.loads(data) if data else None
+    except json.JSONDecodeError:
+        parsed = data.decode(errors="replace")[:400]
+    return status, parsed
+
+
+def upload(client: Client, pdf: Path) -> str:
+    content = pdf.read_bytes()
+    status, task_id = api(
+        client,
+        "POST",
+        "/api/documents/post_document/",
+        {},
+        {"document": (pdf.name, content, "application/pdf")},
+    )
+    if status not in (200, 201):
+        raise SystemExit(f"上传失败 {status}: {task_id}")
+    return str(task_id).strip('"')
+
+
+def wait_task(client: Client, task_id: str, timeout: float = 900) -> None:
+    started = time.time()
+    while time.time() - started < timeout:
+        status, data = api(client, "GET", f"/api/tasks/?task_id={urllib.parse.quote(task_id)}")
+        results = (data or {}).get("results", []) if isinstance(data, dict) else []
+        if results:
+            state = results[0].get("status")
+            if state == "SUCCESS":
+                return
+            if state == "FAILURE":
+                raise SystemExit(f"任务失败：{results[0].get('result')}")
+        time.sleep(2)
+    raise SystemExit(f"等待任务 {task_id} 超时")
+
+
+def search(client: Client, query: str) -> dict:
+    status, data = api(client, "GET", "/api/documents/?query=" + urllib.parse.quote(query))
+    if status != 200:
+        raise SystemExit(f"搜索失败 {status}: {data}")
+    return data
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--package", default=".acde")
+    parser.add_argument("--data", default="/tmp/paperless-e2e")
+    parser.add_argument("--keep", action="store_true")
+    args = parser.parse_args()
+
+    if platform.system() != "Linux" or platform.machine() not in ("x86_64", "AMD64"):
+        raise SystemExit(f"此脚本必须在 linux/amd64 上运行（当前 {platform.system()}/{platform.machine()}）")
+
+    pkg = (ROOT / args.package).resolve()
+    if not (pkg / "web" / "runtime" / "rootfs.tar.gz").exists():
+        raise SystemExit(f"缺少运行时：{pkg}/web/runtime/rootfs.tar.gz")
+    bun = shutil.which("bun")
+    if not bun:
+        raise SystemExit("需要 Bun（PATH 中找不到 bun）")
+
+    data = Path(args.data).resolve()
+    if data.exists():
+        shutil.rmtree(data)
+    data.mkdir(parents=True)
+    sockdir = Path("/tmp") / f"paperless-sock-{os.getpid()}"
+    sockdir.mkdir(parents=True)
+    sock = str(sockdir / "3000.sock")
+
+    env = {
+        **os.environ,
+        "ACDE_APP_ID": "paperless",
+        "ACDE_APP_DATA": str(data),
+        "ACDE_APP_SOCKETS": str(sockdir),
+        "PORT": "3000",
+        "NODE_ENV": "production",
+    }
+
+    backend_log = open(data / "backend.log", "wb")
+    backend = subprocess.Popen(
+        [bun, "--preload", str(pkg / "backend" / "acde-listen.js"), str(pkg / "backend" / "server.js")],
+        cwd=str(data),
+        env=env,
+        stdout=backend_log,
+        stderr=subprocess.STDOUT,
+    )
+
+    results: dict = {}
+    timings: dict = {}
+    try:
+        t0 = time.time()
+        info = wait_ready(sock)
+        timings["boot"] = round(time.time() - t0, 1)
+        log(f"后端就绪，用时 {timings['boot']} 秒；内部阶段 {info.get('timings')}")
+
+        client = Client(sock)
+
+        # 1) 首次启动创建管理员
+        password = "e2e-" + uuid.uuid4().hex[:12]
+        status, headers, _ = form(
+            client,
+            "/__paperless/setup",
+            {"username": "admin", "password": password, "password2": password, "email": "admin@example.com"},
+        )
+        if status not in (302, 303):
+            raise SystemExit(f"创建管理员失败：HTTP {status}")
+        log("管理员已创建")
+
+        # 2) 登录（独立于创建流程，验证真实登录）
+        client.request("GET", "/accounts/login/")
+        status, headers, body = form(
+            client,
+            "/accounts/login/",
+            {"username": "admin", "password": password, "csrfmiddlewaretoken": client.csrf, "next": "/dashboard"},
+        )
+        if status not in (302, 303) or "/accounts/login" in headers.get("location", ""):
+            raise SystemExit(f"登录失败：HTTP {status} -> {headers.get('location')} {body[:200]!r}")
+        log("管理员登录成功")
+
+        # 3) 上传前搜索唯一词，应为 0
+        before = search(client, MARKER)
+        if before.get("count", 0) != 0:
+            raise SystemExit(f"上传前不应搜到 {MARKER}，实际 {before.get('count')}")
+        log("上传前搜索 = 0 ✓")
+
+        # 4) 上传扫描件 → 等 OCR
+        pdf = ROOT / "test-data" / "scan-01-marker.pdf"
+        t1 = time.time()
+        task = upload(client, pdf)
+        log(f"已上传，任务 {task}")
+        wait_task(client, task)
+        timings["ocr_marker"] = round(time.time() - t1, 1)
+        log(f"OCR 任务完成，用时 {timings['ocr_marker']} 秒")
+
+        # 5) 搜索命中，且文件名/标题不含唯一词
+        hits = None
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            got = search(client, MARKER)
+            if got.get("count", 0) >= 1:
+                hits = got
+                break
+            time.sleep(2)
+        if not hits:
+            raise SystemExit("OCR 完成但搜索不到唯一词（检查 worker/索引）")
+        doc = hits["results"][0]
+        doc_id = doc["id"]
+        if MARKER.lower() in (doc.get("title") or "").lower() or MARKER.lower() in (
+            doc.get("original_file_name") or ""
+        ).lower():
+            raise SystemExit("文件名或标题包含测试词，不能证明命中来自 OCR 正文")
+        status, detail = api(client, "GET", f"/api/documents/{doc_id}/")
+        if status != 200 or MARKER.lower() not in (detail.get("content") or "").lower():
+            raise SystemExit("文档正文里没有 OCR 出的测试词")
+        log(f"搜索命中文档 {doc_id}，正文含 {MARKER} ✓")
+
+        # 6) 元数据：标签、通讯方、文档类型
+        status, tag = api(client, "POST", "/api/tags/", {"name": "验收标签", "matching_algorithm": 0})
+        status2, corr = api(client, "POST", "/api/correspondents/", {"name": "验收通讯方", "matching_algorithm": 0})
+        status3, dtype = api(client, "POST", "/api/document_types/", {"name": "验收类型", "matching_algorithm": 0})
+        for st, obj in ((status, tag), (status2, corr), (status3, dtype)):
+            if st not in (200, 201):
+                raise SystemExit(f"创建元数据失败：{st} {obj}")
+        status, _ = api(
+            client,
+            "PATCH",
+            f"/api/documents/{doc_id}/",
+            {"tags": [tag["id"]], "correspondent": corr["id"], "document_type": dtype["id"]},
+        )
+        if status != 200:
+            raise SystemExit(f"更新元数据失败：{status}")
+        _, detail = api(client, "GET", f"/api/documents/{doc_id}/")
+        assert detail["tags"] == [tag["id"]], detail["tags"]
+        assert detail["correspondent"] == corr["id"]
+        assert detail["document_type"] == dtype["id"]
+        log("元数据保存成功 ✓")
+
+        # 7) 匹配规则 → 新导入自动打标签
+        status, rule_tag = api(
+            client,
+            "POST",
+            "/api/tags/",
+            {"name": "归档-自动", "matching_algorithm": 1, "match": RULE_WORD, "is_insensitive": True},
+        )
+        if status not in (200, 201):
+            raise SystemExit(f"创建规则失败：{status} {rule_tag}")
+        log(f"规则已创建：正文含 {RULE_WORD} → 标签 归档-自动")
+        t2 = time.time()
+        task = upload(client, ROOT / "test-data" / "scan-02-match.pdf")
+        wait_task(client, task)
+        timings["ocr_match"] = round(time.time() - t2, 1)
+        _, hit = search(client, "QUIBBERT-4820")
+        if hit.get("count", 0) < 1:
+            raise SystemExit("第二份文件未被索引")
+        matched_id = hit["results"][0]["id"]
+        _, matched_doc = api(client, "GET", f"/api/documents/{matched_id}/")
+        if rule_tag["id"] not in matched_doc["tags"]:
+            raise SystemExit("规则未自动打标签")
+        log("规则命中，自动贴上 归档-自动 ✓")
+
+        # 8) 不匹配文件不应被误贴
+        task = upload(client, ROOT / "test-data" / "scan-03-nomatch.pdf")
+        wait_task(client, task)
+        _, miss = search(client, NOMATCH_WORD)
+        if miss.get("count", 0) < 1:
+            raise SystemExit("第三份文件未被索引")
+        miss_id = miss["results"][0]["id"]
+        _, miss_doc = api(client, "GET", f"/api/documents/{miss_id}/")
+        if rule_tag["id"] in miss_doc["tags"]:
+            raise SystemExit("不匹配文件被误贴标签")
+        log("不匹配文件未误贴 ✓")
+
+        results = {
+            "document_id": doc_id,
+            "matched_document_id": matched_id,
+            "nomatch_document_id": miss_id,
+            "timings": timings,
+        }
+
+        # 9) 重启保持：停后端，用同一数据目录再启动，搜索与元数据仍在
+        backend.terminate()
+        backend.wait(timeout=60)
+        backend = subprocess.Popen(
+            [bun, "--preload", str(pkg / "backend" / "acde-listen.js"), str(pkg / "backend" / "server.js")],
+            cwd=str(data),
+            env=env,
+            stdout=backend_log,
+            stderr=subprocess.STDOUT,
+        )
+        wait_ready(sock, timeout=900)
+        client = Client(sock)
+        client.request("GET", "/accounts/login/")
+        status, headers, body = form(
+            client,
+            "/accounts/login/",
+            {"username": "admin", "password": password, "csrfmiddlewaretoken": client.csrf, "next": "/dashboard"},
+        )
+        if status not in (302, 303):
+            raise SystemExit("重启后登录失败")
+        after = search(client, MARKER)
+        if after.get("count", 0) < 1:
+            raise SystemExit("重启后搜索不到文档")
+        _, detail = api(client, "GET", f"/api/documents/{doc_id}/")
+        if detail["tags"] != [tag["id"]] or detail["correspondent"] != corr["id"]:
+            raise SystemExit("重启后元数据丢失")
+        log("重启后搜索与元数据保持 ✓")
+
+        print("E2E_RESULT " + json.dumps(results, ensure_ascii=False))
+        return 0
+    finally:
+        try:
+            backend.terminate()
+            backend.wait(timeout=60)
+        except Exception:
+            backend.kill()
+        backend_log.close()
+        if not args.keep:
+            shutil.rmtree(data, ignore_errors=True)
+            shutil.rmtree(sockdir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

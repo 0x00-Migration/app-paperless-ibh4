@@ -47,7 +47,7 @@ def log(msg: str) -> None:
 
 def http(url: str, headers: dict[str, str] | None = None) -> urllib.request.addinfourl:
     req = urllib.request.Request(url, headers=headers or {})
-    return urllib.request.urlopen(req, timeout=120)
+    return urllib.request.urlopen(req, timeout=300)
 
 
 def ghcr_token() -> str:
@@ -61,19 +61,37 @@ def fetch_json(path: str, token: str, accept: str) -> dict:
         return json.load(r)
 
 
-def download_blob(digest: str, token: str) -> Path:
+def download_blob(digest: str, token: str, attempts: int = 12) -> Path:
+    """带断点续传的下载：网络中断后从 .part 继续，最后校验 sha256。"""
+    import time
+
     BLOBS.mkdir(parents=True, exist_ok=True)
     dest = BLOBS / digest.replace(":", "_")
-    if dest.exists() and dest.stat().st_size > 0:
+    if dest.exists() and dest.stat().st_size > 0 and sha256(dest) == digest:
         return dest
     tmp = dest.with_suffix(".part")
-    log(f"下载 {digest[:19]} …")
-    with http(f"{GHCR}/v2/{IMAGE_REPO}/blobs/{digest}", {"Authorization": f"Bearer {token}"}) as r, open(tmp, "wb") as f:
-        shutil.copyfileobj(r, f, 1024 * 1024)
-    if sha256(tmp) != digest:
-        tmp.unlink(missing_ok=True)
-        raise SystemExit(f"layer 校验失败：{digest}")
-    tmp.rename(dest)
+    for attempt in range(1, attempts + 1):
+        have = tmp.stat().st_size if tmp.exists() else 0
+        headers = {"Authorization": f"Bearer {token}"}
+        if have:
+            headers["Range"] = f"bytes={have}-"
+        try:
+            log(f"下载 {digest[:19]} …（第 {attempt} 次，已有 {have // 1048576} MB）")
+            with http(f"{GHCR}/v2/{IMAGE_REPO}/blobs/{digest}", headers) as r:
+                partial = getattr(r, "status", 200) == 206
+                if have and not partial:
+                    have = 0
+                with open(tmp, "ab" if have else "wb") as f:
+                    shutil.copyfileobj(r, f, 1 << 20)
+            if sha256(tmp) != digest:
+                raise IOError("校验和不匹配")
+            tmp.rename(dest)
+            return dest
+        except Exception as exc:
+            log(f"下载中断：{exc}")
+            if attempt == attempts:
+                raise SystemExit(f"layer 下载失败：{digest}") from exc
+            time.sleep(min(30, 3 * attempt))
     return dest
 
 
