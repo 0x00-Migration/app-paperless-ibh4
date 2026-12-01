@@ -287,6 +287,41 @@ def probe_tessdata(data: Path, rt: Path) -> None:
             )
 
 
+def probe_gs(data: Path, rt: Path) -> None:
+    gsbase = rt / "usr/share/ghostscript"
+    gsdir = None
+    if gsbase.exists():
+        vers = sorted(p for p in gsbase.iterdir() if p.is_dir())
+        gsdir = vers[-1] if vers else None
+        log(f"gs 探针：版本目录 {[p.name for p in vers]}，选中 {gsdir}")
+    env = {**os.environ}
+    if gsdir:
+        env["GS_LIB"] = (
+            f"{gsdir}/Resource/Init:{gsdir}/lib:{gsdir}/Resource/Font:{gsdir}/fonts:{rt}/usr/share/fonts"
+        )
+        for rel in ("Resource/Init/gs_init.ps", "Resource/Init", "lib", "Resource/Font", "fonts"):
+            log(f"gs 探针：{rel} exists={(gsdir / rel).exists()}")
+    binp = data / "bin" / "gs"
+    nd = subprocess.run(
+        [str(binp), "-dNODISPLAY", "-dBATCH", "-dNOPAUSE", "-c", "quit"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    log(f"gs 探针 NODISPLAY rc={nd.returncode} {(nd.stdout + nd.stderr).strip()[:800]}")
+    icc = sorted((rt / "usr/local/lib").glob("python3.*/site-packages/ocrmypdf/data/sRGB.icc"))
+    cmd = [
+        str(binp), "-dBATCH", "-dNOPAUSE", "-dSAFER", "-sDEVICE=pdfwrite",
+        "-sColorConversionStrategy=RGB", "-dPDFA=2", "-dPDFACompatibilityPolicy=1",
+        "-sOutputFile=/tmp/gs-probe.pdf",
+    ]
+    if icc:
+        cmd.append(f"-sOutputICCProfile={icc[0]}")
+    cmd.append(str(ROOT / "test-data" / "scan-01-marker.pdf"))
+    pa = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    log(f"gs 探针 PDFA rc={pa.returncode} {(pa.stdout + pa.stderr).strip()[-1500:]}")
+
+
 def dump_logs(data: Path) -> None:
     """把运行日志复制到仓库内目录（CI artifact 只允许工作区内路径），并打印末尾。"""
     out = ROOT / ".e2e-logs"
@@ -297,7 +332,7 @@ def dump_logs(data: Path) -> None:
             continue
         shutil.copyfile(src, out / src.name)
         lines = src.read_text("utf-8", errors="replace").splitlines()
-        tail = lines[-100:]
+        tail = lines[-300:]
         log(f"--- {rel} 末尾 {len(tail)} 行 ---")
         for line in tail:
             print("  " + line, flush=True)
@@ -362,6 +397,7 @@ def main() -> int:
         log(f"后端就绪，用时 {timings['boot']} 秒；内部阶段 {info.get('timings')}")
         probe_runtime(data)
         probe_tessdata(data, data / "runtime" / "rootfs")
+        probe_gs(data, data / "runtime" / "rootfs")
 
         client = Client(sock)
 

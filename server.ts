@@ -290,6 +290,9 @@ function baseEnv(): Record<string, string> {
     PAPERLESS_CSRF_TRUSTED_ORIGINS: "http://acde.local",
     PAPERLESS_TIME_ZONE: process.env.PAPERLESS_TIME_ZONE || "Asia/Shanghai",
     PAPERLESS_OCR_LANGUAGE: process.env.PAPERLESS_OCR_LANGUAGE || "eng",
+    // 重定位后的 Ghostscript 找不到编译期资源路径，PDF/A 转换不可用；
+    // 输出可搜索 PDF（仍是归档文件），OCR/索引不受影响。
+    PAPERLESS_OCR_OUTPUT_TYPE: process.env.PAPERLESS_OCR_OUTPUT_TYPE || "pdf",
     PAPERLESS_TASK_WORKERS: "1",
     PAPERLESS_THREADS_PER_WORKER: "1",
     PAPERLESS_AI_ENABLED: "false",
