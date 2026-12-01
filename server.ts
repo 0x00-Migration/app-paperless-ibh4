@@ -190,7 +190,8 @@ async function shutdown(code = 0) {
 function detect(sub: string): string | null {
   const base = join(RT, sub)
   if (!existsSync(base)) return null
-  const versions = readdirSync(base).filter((v) => existsSync(join(base, v)))
+  // 只认版本号目录，避免把 ghostscript 的 fonts/ 之类子目录当成版本
+  const versions = readdirSync(base).filter((v) => /^\d/.test(v) && existsSync(join(base, v)))
   versions.sort()
   return versions.length ? join(base, versions[versions.length - 1]) : null
 }

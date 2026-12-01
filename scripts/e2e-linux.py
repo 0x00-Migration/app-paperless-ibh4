@@ -291,7 +291,7 @@ def probe_gs(data: Path, rt: Path) -> None:
     gsbase = rt / "usr/share/ghostscript"
     gsdir = None
     if gsbase.exists():
-        vers = sorted(p for p in gsbase.iterdir() if p.is_dir())
+        vers = sorted(p for p in gsbase.iterdir() if p.is_dir() and p.name[:1].isdigit())
         gsdir = vers[-1] if vers else None
         log(f"gs 探针：版本目录 {[p.name for p in vers]}，选中 {gsdir}")
     env = {**os.environ}
@@ -498,7 +498,7 @@ def main() -> int:
         task = upload(client, ROOT / "test-data" / "scan-02-match.pdf")
         wait_task(client, task, label="scan-02-match")
         timings["ocr_match"] = round(time.time() - t2, 1)
-        _, hit = search(client, "QUIBBERT-4820")
+        hit = search(client, "QUIBBERT-4820")
         if hit.get("count", 0) < 1:
             raise SystemExit("第二份文件未被索引")
         matched_id = hit["results"][0]["id"]
@@ -510,7 +510,7 @@ def main() -> int:
         # 8) 不匹配文件不应被误贴
         task = upload(client, ROOT / "test-data" / "scan-03-nomatch.pdf")
         wait_task(client, task, label="scan-03-nomatch")
-        _, miss = search(client, NOMATCH_WORD)
+        miss = search(client, NOMATCH_WORD)
         if miss.get("count", 0) < 1:
             raise SystemExit("第三份文件未被索引")
         miss_id = miss["results"][0]["id"]
