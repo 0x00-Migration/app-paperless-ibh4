@@ -49,7 +49,9 @@ def log(msg: str) -> None:
 
 
 def http(url: str, headers: dict[str, str] | None = None) -> urllib.request.addinfourl:
-    req = urllib.request.Request(url, headers=headers or {})
+    merged = {"User-Agent": "paperless-runtime/1.0 (+https://github.com/0x00-Migration)"}
+    merged.update(headers or {})
+    req = urllib.request.Request(url, headers=merged)
     return urllib.request.urlopen(req, timeout=300)
 
 
