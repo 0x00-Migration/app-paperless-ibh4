@@ -129,39 +129,47 @@ acdev 0.1.3 的清单 schema **没有** `actions`/`acde:actions` 字段（已核
 | 项目 | 结果 |
 | --- | --- |
 | 构建（ubuntu-24.04 x86_64，GitHub Actions） | 通过；`acdev check --platform linux` / `acdev build` 成功 |
-| linux/amd64 端到端（上传→OCR→搜索→元数据→规则→actions→重启） | **通过**，提交 `59e07aa` |
-| 安装包大小 | `.acde` 1018 MB（Actions 产物 zip 1,061,584,776 字节 ≈ 1.01 GB） |
-| 首次启动用时（空数据目录） | **51.0 秒**（解包 18.7s / Redis 19.0s / 迁移 30.4s / 索引 35.2s / Web 44.8s / worker 50.8s） |
-| 单页 OCR 耗时 | **6.3 秒**（第一份），第二份 8.1 秒（含规则匹配） |
-| Actions 产物 | `package-59e07aa...`，见 CI 链接 |
+| linux/amd64 端到端（登录/退出重登→上传→OCR→搜索→元数据→规则→actions→重启） | **通过**，提交 `c044854` |
+| 安装包大小 | `.acde` 1018 MB（Actions 产物 zip 1,061,584,893 字节 ≈ 1.01 GB） |
+| 首次启动用时（空数据目录） | **39.0 秒**（解包 15.7s / Redis 15.9s / 迁移 24.2s / 索引 27.8s / Web 34.8s / worker 39.0s） |
+| 单页 OCR 耗时 | **6.3 秒**（第一份），第二份 6.1 秒（含规则匹配） |
+| Actions 产物 | `package-c044854...`，见 CI 链接 |
 | macOS 调试 | 未做窗口实测；仅在 macOS 上完成 `acdev check --platform linux`、Bun 构建与脚本校验 |
 | Dopame 实际窗口测试 | **未实测**（本机无 QEMU/容器运行时，详见第 9 节） |
 
 E2E 实测输出（`scripts/e2e-linux.py`，GitHub Actions `ubuntu-24.04` x86_64）：
 
 ```
-[e2e] 后端就绪，用时 51.0 秒；内部阶段 {'runtime': 18703, 'redis': 18975, 'migrate': 30367, 'index': 35234, 'web': 44829, 'worker': 50838, 'ready': 50838}
+[e2e] 后端就绪，用时 39.0 秒；内部阶段 {'runtime': 15686, 'redis': 15908, 'migrate': 24170, 'index': 27814, 'web': 34760, 'worker': 38966, 'ready': 38967}
 [e2e] 管理员已创建
 [e2e] 管理员登录成功
 [e2e] 退出并重新登录成功 ✓
 [e2e] 上传前搜索 = 0 ✓
-[e2e] 已上传，任务 280b7bcc-581e-4d81-b430-b50f270ce0c5
-[e2e] 任务 280b7bcc 状态 pending（scan-01-marker）→ started → success
+[e2e] 已上传，任务 d7a0e89c-6c88-4cab-b6db-3c74a5f61ca7
+[e2e] 任务 d7a0e89c 状态 pending（scan-01-marker）
+[e2e] 任务 d7a0e89c 状态 started（scan-01-marker）
+[e2e] 任务 d7a0e89c 状态 success（scan-01-marker）
 [e2e] OCR 任务完成，用时 6.3 秒
 [e2e] 搜索命中文档 1，正文含 ZORBLAX-7731 ✓
 [e2e] 元数据保存成功 ✓
-[e2e] 任务 52ed7c20（scan-02-match）success
+[e2e] 规则已创建：正文含 INVOICE-ARCHIVE → 标签 归档-自动
+[e2e] 任务 611b389c（scan-02-match）success
+[e2e] scan-02 关联文档：[2]
 [e2e] 规则命中，自动贴上 归档-自动，且可被正文搜索 ✓
-[e2e] 任务 41a8cd12（scan-03-nomatch）success
+[e2e] 任务 ad4c64ed（scan-03-nomatch）success
+[e2e] scan-03 关联文档：[3]
 [e2e] 不匹配文件未误贴 ✓
+[e2e] 任务 4ff689de（action-import）success
 [e2e] actions：resources/search/rule/import/metadata 均可调用 ✓
 [e2e] 重启后搜索与元数据保持 ✓
-E2E_RESULT {"document_id": 1, "matched_document_id": 2, "nomatch_document_id": 3, "timings": {"boot": 51.0, "ocr_marker": 6.3, "ocr_match": 8.1}}
+E2E_RESULT {"document_id": 1, "matched_document_id": 2, "nomatch_document_id": 3, "timings": {"boot": 39.0, "ocr_marker": 6.3, "ocr_match": 6.1}}
 ```
 
+同一构造在 CI 上两次实测首次启动为 39–51 秒（缓存与机器负载不同）。
+
 CI：
-- 构建与检查：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46706317811
-- linux/amd64 端到端：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46706317932
+- 构建与检查：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46712180574
+- linux/amd64 端到端：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46712180556
 
 ## 9. 已知限制与未验证事项
 
