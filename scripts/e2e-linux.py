@@ -158,6 +158,19 @@ def upload(client: Client, pdf: Path) -> str:
     return str(task_id).strip('"')
 
 
+def wait_search(client: Client, query: str, timeout: float = 120) -> dict:
+    """搜索可能需要一点索引提交时间，重试到命中或超时。"""
+    started = time.time()
+    last = 0
+    while time.time() - started < timeout:
+        got = search(client, query)
+        last = got.get("count", 0)
+        if last >= 1:
+            return got
+        time.sleep(2)
+    raise SystemExit(f"搜索 {query} 超时，最后 count={last}")
+
+
 def wait_task(client: Client, task_id: str, timeout: float = 900, label: str = "") -> dict:
     """轮询 /api/tasks/?task_id= 直到终态。
 
@@ -442,16 +455,7 @@ def main() -> int:
         log(f"OCR 任务完成，用时 {timings['ocr_marker']} 秒")
 
         # 5) 搜索命中，且文件名/标题不含唯一词
-        hits = None
-        deadline = time.time() + 120
-        while time.time() < deadline:
-            got = search(client, MARKER)
-            if got.get("count", 0) >= 1:
-                hits = got
-                break
-            time.sleep(2)
-        if not hits:
-            raise SystemExit("OCR 完成但搜索不到唯一词（检查 worker/索引）")
+        hits = wait_search(client, MARKER)
         doc = hits["results"][0]
         doc_id = doc["id"]
         if MARKER.lower() in (doc.get("title") or "").lower() or MARKER.lower() in (
@@ -496,27 +500,40 @@ def main() -> int:
         log(f"规则已创建：正文含 {RULE_WORD} → 标签 归档-自动")
         t2 = time.time()
         task = upload(client, ROOT / "test-data" / "scan-02-match.pdf")
-        wait_task(client, task, label="scan-02-match")
+        task_item = wait_task(client, task, label="scan-02-match")
         timings["ocr_match"] = round(time.time() - t2, 1)
-        hit = search(client, "QUIBBERT-4820")
-        if hit.get("count", 0) < 1:
-            raise SystemExit("第二份文件未被索引")
-        matched_id = hit["results"][0]["id"]
+        related = (task_item or {}).get("related_document_ids") or []
+        log(f"scan-02 关联文档：{related}")
+        if related:
+            matched_id = related[0]
+        else:
+            hit = wait_search(client, "QUIBBERT-4820")
+            matched_id = hit["results"][0]["id"]
         _, matched_doc = api(client, "GET", f"/api/documents/{matched_id}/")
         if rule_tag["id"] not in matched_doc["tags"]:
-            raise SystemExit("规则未自动打标签")
-        log("规则命中，自动贴上 归档-自动 ✓")
+            raise SystemExit(f"规则未自动打标签：{matched_doc['tags']}")
+        if RULE_WORD.lower() not in (matched_doc.get("content") or "").lower():
+            raise SystemExit("OCR 正文中没有规则词，无法解释命中")
+        by_rule = wait_search(client, RULE_WORD)
+        if matched_id not in [d["id"] for d in by_rule["results"]]:
+            raise SystemExit("规则词搜索没有返回第二份文档")
+        log("规则命中，自动贴上 归档-自动，且可被正文搜索 ✓")
 
         # 8) 不匹配文件不应被误贴
         task = upload(client, ROOT / "test-data" / "scan-03-nomatch.pdf")
-        wait_task(client, task, label="scan-03-nomatch")
-        miss = search(client, NOMATCH_WORD)
-        if miss.get("count", 0) < 1:
-            raise SystemExit("第三份文件未被索引")
-        miss_id = miss["results"][0]["id"]
+        task_item = wait_task(client, task, label="scan-03-nomatch")
+        related = (task_item or {}).get("related_document_ids") or []
+        log(f"scan-03 关联文档：{related}")
+        if related:
+            miss_id = related[0]
+        else:
+            miss = wait_search(client, NOMATCH_WORD)
+            miss_id = miss["results"][0]["id"]
         _, miss_doc = api(client, "GET", f"/api/documents/{miss_id}/")
         if rule_tag["id"] in miss_doc["tags"]:
             raise SystemExit("不匹配文件被误贴标签")
+        if NOMATCH_WORD.lower() not in (miss_doc.get("content") or "").lower():
+            raise SystemExit("OCR 正文中没有第三份文件的词")
         log("不匹配文件未误贴 ✓")
 
         # 8.5) 可调用动作（actions）：资源发现 → 搜索 → 建规则 → 导入 → 改元数据
