@@ -261,6 +261,44 @@ def install_asgi_server(root: Path) -> dict:
 
 # ---- 校验与打包 -----------------------------------------------------------
 
+def sanitize_static(root: Path) -> int:
+    """静态目录里的符号链接可能指向镜像内的绝对路径（如 /usr/src/...），
+    在重定位后的 rootfs 里会悬空，导致 whitenoise 扫描时 FileNotFoundError。
+    这里把文件链接实体化成副本、目录链接改成相对链接，悬空链接直接删除。
+    """
+    static_dir = root / "usr/src/paperless/static"
+    if not static_dir.exists():
+        return 0
+    fixed = 0
+    for dirpath, dirnames, filenames in os.walk(static_dir, topdown=False):
+        for name in dirnames + filenames:
+            p = Path(dirpath) / name
+            if not p.is_symlink():
+                continue
+            target = os.readlink(p)
+            if target.startswith("/"):
+                cand = root / target.lstrip("/")
+            else:
+                cand = Path(os.path.normpath(os.path.join(dirpath, target)))
+            if not cand.exists():
+                p.unlink(missing_ok=True)
+                fixed += 1
+                continue
+            if cand.is_dir():
+                rel = os.path.relpath(cand, p.parent)
+                p.unlink()
+                os.symlink(rel, p)
+            else:
+                tmp = p.with_name(p.name + ".materialize")
+                shutil.copy2(cand, tmp)
+                p.unlink()
+                tmp.rename(p)
+            fixed += 1
+    if fixed:
+        log(f"静态目录链接处理：{fixed} 个")
+    return fixed
+
+
 def verify_arch(root: Path) -> None:
     keys = [
         ("usr/local/bin/python3.14", True),
@@ -350,6 +388,7 @@ def main() -> None:
 
     redis_info = build_redis(ROOTFS)
     asgi_info = install_asgi_server(ROOTFS)
+    sanitize_static(ROOTFS)
     verify_arch(ROOTFS)
 
     py = ROOTFS / "usr/local/bin/python3.14"
