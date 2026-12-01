@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""抓取固定版本的 Paperless-ngx linux/amd64 运行时。
+"""构建 Paperless-ngx 的 linux/amd64 运行时（必须在 Linux x86_64 上运行）。
 
 流程：
 1. 按 digest 从 GHCR 拉取 paperless-ngx 官方镜像（amd64）的所有层；
-2. 解包成 rootfs（处理 OCI whiteout）；
-3. 从 Debian trixie 仓库补齐 redis-server 及其依赖（镜像本身不含 Redis）；
-4. 生成 public/runtime/rootfs.tar.gz（确定性打包，保留可执行位）。
+2. 解包成 rootfs（处理 OCI whiteout、符号链接与硬链接）；
+3. 用固定源码编译 Redis（MALLOC=libc，不依赖外部 OpenSSL/jemalloc）；
+4. 用 file(1) 断言关键程序的架构与语言包；
+5. 确定性打包为 public/runtime/rootfs.tar.gz（保留可执行位）。
 
-只依赖 Python 标准库；zstd 压缩的 .deb 需要 `pip install zstandard`。
+只依赖 Python 标准库 + gcc/make/tar/file。
 """
 
 from __future__ import annotations
@@ -15,11 +16,11 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
-import lzma
 import os
-import re
+import platform
 import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 import urllib.request
@@ -31,8 +32,10 @@ IMAGE_TAG = "3.5.1"
 # linux/amd64 镜像清单的 digest（钉死，保证可复现）
 AMD64_MANIFEST = "sha256:f477d12a1ff8740d9a32bccc50814cd7740bf00d5e2694c294ae0334bb956539"
 GHCR = "https://ghcr.io"
-DEBIAN = "http://deb.debian.org/debian"
-DEBIAN_SUITE = "trixie"
+
+REDIS_VERSION = "8.0.2"
+REDIS_URL = f"https://download.redis.io/releases/redis-{REDIS_VERSION}.tar.gz"
+REDIS_SHA256 = "e9296b67b54c91befbcca046d67071c780a1f7c9f9e1ae5ed94773c3bb9b542f"
 
 ROOT = Path(__file__).resolve().parent.parent
 CACHE = ROOT / ".cache" / "runtime"
@@ -50,9 +53,16 @@ def http(url: str, headers: dict[str, str] | None = None) -> urllib.request.addi
     return urllib.request.urlopen(req, timeout=300)
 
 
+def sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return "sha256:" + h.hexdigest()
+
+
 def ghcr_token() -> str:
-    url = f"{GHCR}/token?scope=repository:{IMAGE_REPO}:pull&service=ghcr.io"
-    with http(url) as r:
+    with http(f"{GHCR}/token?scope=repository:{IMAGE_REPO}:pull&service=ghcr.io") as r:
         return json.load(r)["token"]
 
 
@@ -95,20 +105,8 @@ def download_blob(digest: str, token: str, attempts: int = 12) -> Path:
     return dest
 
 
-def sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return "sha256:" + h.hexdigest()
-
-
 def _target(root: Path, name: str) -> Path | None:
-    """把 tar 内路径映射到 rootfs 内，拒绝越界。
-
-    只做词法归一化，不 resolve()：镜像里的时区库等存在符号链接环，
-    跟随链接会抛 ELOOP。
-    """
+    """把归档内路径映射到 rootfs 内，只做词法归一化（镜像里有符号链接环）。"""
     name = name.lstrip("./")
     if not name or name == ".":
         return None
@@ -119,11 +117,20 @@ def _target(root: Path, name: str) -> Path | None:
     return Path(p)
 
 
+def rm_path(p: Path) -> None:
+    try:
+        st = p.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(st.st_mode):
+        shutil.rmtree(p, ignore_errors=True)
+    else:
+        p.unlink(missing_ok=True)
+
+
 def extract_layer(blob: Path, root: Path) -> None:
-    """解包一层，处理 OCI whiteout。"""
     with tarfile.open(blob, "r:*") as tar:
         members = tar.getmembers()
-        # 先处理 whiteout（删除），再解包常规文件
         for m in members:
             base = os.path.basename(m.name)
             if base == ".wh..wh..opq":
@@ -144,15 +151,19 @@ def extract_layer(blob: Path, root: Path) -> None:
                 continue
             if m.isdir():
                 dest.mkdir(parents=True, exist_ok=True)
-            elif m.issym() or m.islnk():
+            elif m.issym():
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 rm_path(dest)
                 try:
-                    if m.issym():
-                        os.symlink(m.linkname, dest)
-                    else:
-                        os.link(_target(root, m.linkname), dest)
+                    os.symlink(m.linkname, dest)
                 except FileExistsError:
+                    pass
+            elif m.islnk():
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                rm_path(dest)
+                try:
+                    os.link(_target(root, m.linkname), dest)
+                except (FileNotFoundError, FileExistsError):
                     pass
             elif m.isfile():
                 dest.parent.mkdir(parents=True, exist_ok=True)
@@ -163,220 +174,48 @@ def extract_layer(blob: Path, root: Path) -> None:
                 with open(dest, "wb") as out:
                     shutil.copyfileobj(src, out, 1 << 20)
                 os.chmod(dest, m.mode & 0o777)
-            # 设备节点等直接跳过
     log(f"已解包 {blob.name[:23]}")
 
 
-def rm_path(p: Path) -> None:
-    try:
-        st = p.lstat()
-    except FileNotFoundError:
-        return
-    if stat.S_ISDIR(st.st_mode):
-        shutil.rmtree(p, ignore_errors=True)
-    else:
-        p.unlink(missing_ok=True)
+# ---- Redis：固定源码编译 --------------------------------------------------
 
-
-# ---- Debian 依赖补齐 ------------------------------------------------------
-
-def installed_packages(root: Path) -> set[str]:
-    status = root / "var/lib/dpkg/status"
-    names: set[str] = set()
-    if not status.exists():
-        return names
-    for block in status.read_text(errors="ignore").split("\n\n"):
-        m = re.search(r"^Package:\s*(\S+)$", block, re.M)
-        st = re.search(r"^Status:\s*(.+)$", block, re.M)
-        if m and st and "installed" in st.group(1):
-            names.add(m.group(1))
-    return names
-
-
-def debian_index() -> dict[str, dict[str, str]]:
-    cache = CACHE / f"Packages-{DEBIAN_SUITE}-amd64.xz"
-    if not cache.exists():
-        log("下载 Debian Packages 索引 …")
-        with http(f"{DEBIAN}/dists/{DEBIAN_SUITE}/main/binary-amd64/Packages.xz") as r, open(cache, "wb") as f:
+def build_redis(root: Path) -> dict:
+    src_tar = CACHE / f"redis-{REDIS_VERSION}.tar.gz"
+    if not src_tar.exists() or sha256(src_tar) != f"sha256:{REDIS_SHA256}":
+        log(f"下载 redis {REDIS_VERSION} 源码 …")
+        with http(REDIS_URL) as r, open(src_tar, "wb") as f:
             shutil.copyfileobj(r, f, 1 << 20)
-    text = lzma.decompress(cache.read_bytes()).decode(errors="ignore")
-    pkgs: dict[str, dict[str, str]] = {}
-    for block in text.split("\n\n"):
-        fields: dict[str, str] = {}
-        key = None
-        for line in block.splitlines():
-            if line.startswith(" ") and key:
-                fields[key] += " " + line.strip()
-            elif ":" in line:
-                key, _, val = line.partition(":")
-                fields[key.strip()] = val.strip()
-        if "Package" in fields and "Filename" in fields:
-            pkgs[fields["Package"]] = fields
-    return pkgs
+        if sha256(src_tar) != f"sha256:{REDIS_SHA256}":
+            src_tar.unlink(missing_ok=True)
+            raise SystemExit("redis 源码校验失败")
+    src_dir = CACHE / f"redis-{REDIS_VERSION}"
+    if not (src_dir / "src" / "redis-server").exists():
+        if src_dir.exists():
+            shutil.rmtree(src_dir)
+        log("编译 redis（MALLOC=libc, 无 TLS）…")
+        subprocess.run(["tar", "-xzf", str(src_tar), "-C", str(CACHE)], check=True)
+        res = subprocess.run(
+            ["make", "-C", str(src_dir), "-j", str(os.cpu_count() or 4), "MALLOC=libc", "BUILD_TLS=no"],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            log(res.stdout[-2000:])
+            log(res.stderr[-2000:])
+            raise SystemExit("redis 编译失败")
+    dest = root / "usr/bin/redis-server"
+    if dest.exists() or dest.is_symlink():
+        rm_path(dest)
+    shutil.copyfile(src_dir / "src" / "redis-server", dest)
+    os.chmod(dest, 0o755)
+    ver = subprocess.run([str(dest), "--version"], capture_output=True, text=True).stdout.strip()
+    log(f"redis: {ver}")
+    return {"version": ver, "builtFrom": REDIS_URL, "sha256": REDIS_SHA256}
 
 
-def dep_names(fields: dict[str, str]) -> list[str]:
-    out: list[str] = []
-    for key in ("Pre-Depends", "Depends"):
-        raw = fields.get(key, "")
-        for item in raw.split(","):
-            item = item.strip()
-            if not item:
-                continue
-            # 只取第一个候选，去掉版本约束与架构限定
-            name = item.split("|")[0].strip().split(" ")[0].split(":")[0]
-            if name:
-                out.append(name)
-    return out
-
-
-def extract_deb(path: Path, root: Path) -> list[str]:
-    """解包 .deb（ar + data.tar.*），仅补齐缺失文件，返回写入的文件列表。"""
-    data = path.read_bytes()
-    if not data.startswith(b"!<arch>\n"):
-        raise SystemExit(f"不是 ar 归档：{path}")
-    pos = 8
-    payload: bytes | None = None
-    while pos + 60 <= len(data):
-        header = data[pos : pos + 60]
-        name = header[:16].decode(errors="ignore").strip().rstrip("/")
-        size = int(header[48:58].decode(errors="ignore").strip())
-        pos += 60
-        chunk = data[pos : pos + size]
-        pos += size + (size % 2)
-        if name.startswith("data.tar"):
-            payload = chunk
-            break
-    if payload is None:
-        raise SystemExit(f"deb 内没有 data.tar：{path}")
-
-    import io
-
-    if payload[:4] == b"\x28\xb5\x2f\xfd":  # zstd
-        try:
-            import zstandard  # type: ignore
-        except ImportError:
-            raise SystemExit("需要 zstd 支持：pip install zstandard") from None
-        raw = zstandard.ZstdDecompressor().decompress(payload, max_output_size=1 << 31)
-        stream: io.BytesIO = io.BytesIO(raw)
-    else:
-        stream = io.BytesIO(payload)
-
-    written: list[str] = []
-    with tarfile.open(fileobj=stream, mode="r:*") as tar:
-        members = tar.getmembers()
-        # 普通文件
-        for m in members:
-            if not m.isfile():
-                continue
-            name = m.name.lstrip("./")
-            if name in ("", ".", "./"):
-                continue
-            dest = root / name
-            if dest.exists():
-                continue  # 已安装的库不覆盖
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            src = tar.extractfile(m)
-            if src is None:
-                continue
-            with open(dest, "wb") as f:
-                shutil.copyfileobj(src, f)
-            os.chmod(dest, m.mode & 0o777)
-            written.append(name)
-        # 符号链接与硬链接（Redis 的 redis-server 就是硬链接，不能漏）
-        for m in members:
-            name = m.name.lstrip("./")
-            if name in ("", ".", "./"):
-                continue
-            dest = root / name
-            if dest.exists() or os.path.islink(dest):
-                continue
-            if m.issym():
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                os.symlink(m.linkname, dest)
-                written.append(name)
-            elif m.islnk():
-                src = root / m.linkname.lstrip("./")
-                if not src.exists():
-                    continue
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(src, dest)  # 用复制代替硬链接，避免跨设备/权限问题
-                os.chmod(dest, m.mode & 0o777)
-                written.append(name)
-    return written
-
-
-def add_redis(root: Path, pkgs: dict[str, dict[str, str]]) -> dict:
-    installed = installed_packages(root)
-    need: list[str] = []
-    seen: set[str] = set()
-
-    def walk(name: str) -> None:
-        if name in seen or name in installed:
-            return
-        seen.add(name)
-        fields = pkgs.get(name)
-        if not fields:
-            log(f"警告：Debian 索引里没有 {name}，跳过")
-            return
-        need.append(name)
-        for dep in dep_names(fields):
-            walk(dep)
-
-    walk("redis-server")
-    debdir = CACHE / "debs"
-    debdir.mkdir(parents=True, exist_ok=True)
-    files: list[str] = []
-    for name in need:
-        fields = pkgs[name]
-        url = f"{DEBIAN}/{fields['Filename']}"
-        dest = debdir / os.path.basename(fields["Filename"])
-        if not dest.exists():
-            log(f"下载 {name} {fields.get('Version', '')}")
-            with http(url) as r, open(dest, "wb") as f:
-                shutil.copyfileobj(r, f)
-        files += extract_deb(dest, root)
-    log(f"Redis 补齐包：{', '.join(need)}")
-    return {"packages": need, "files": len(files)}
-
-
-# ---- 打包 ----------------------------------------------------------------
-
-def pack(root: Path, out: Path) -> None:
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_suffix(".tar.gz.part")
-    log("打包 rootfs.tar.gz（数分钟）…")
-    with open(tmp, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=6, mtime=0) as gz:
-        with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tar:
-            for dirpath, dirnames, filenames in os.walk(root):
-                dirnames.sort()
-                filenames.sort()
-                rel_dir = os.path.relpath(dirpath, root)
-                if rel_dir == ".":
-                    rel_dir = ""
-                entries = [rel_dir + "/" if rel_dir else ""] if rel_dir else []
-                for name in entries + [os.path.join(rel_dir, n) for n in filenames]:
-                    if not name:
-                        continue
-                    full = root / name
-                    arc = name.rstrip("/")
-                    info = tar.gettarinfo(str(full), arcname=arc)
-                    info.uid = info.gid = 0
-                    info.uname = info.gname = "root"
-                    info.mtime = 1700000000
-                    if info.isreg():
-                        with open(full, "rb") as f:
-                            tar.addfile(info, f)
-                    else:
-                        tar.addfile(info)
-    tmp.rename(out)
-    log(f"打包完成：{out} ({out.stat().st_size / 1048576:.0f} MB)")
-
+# ---- 校验与打包 -----------------------------------------------------------
 
 def verify_arch(root: Path) -> None:
-    """用 file(1) 检查关键可执行文件确实是 x86_64 ELF，避免混入 arm64 产物。"""
-    import subprocess
-
     keys = [
         ("usr/local/bin/python3.14", True),
         ("usr/bin/redis-server", True),
@@ -396,12 +235,8 @@ def verify_arch(root: Path) -> None:
             else:
                 log(f"提示：缺少 {rel}")
             continue
-        try:
-            # -L：跟随符号链接（redis-server 是指向 redis-check-rdb 的链接）
-            out = subprocess.run(["file", "-L", "-b", str(p)], capture_output=True, text=True).stdout.strip()
-        except FileNotFoundError:
-            log("没有 file(1)，跳过架构检查")
-            return
+        # -L：跟随符号链接（镜像里 redis-server 等可能是指向真实二进制的链接）
+        out = subprocess.run(["file", "-L", "-b", str(p)], capture_output=True, text=True).stdout.strip()
         ok = "ELF 64-bit" in out and ("x86-64" in out or "x86_64" in out)
         log(f"{'ok  ' if ok else 'FAIL'} {rel}: {out}")
         if not ok:
@@ -416,31 +251,58 @@ def verify_arch(root: Path) -> None:
         raise SystemExit("运行时检查失败：" + ", ".join(bad))
 
 
+def pack(root: Path, out: Path) -> None:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_suffix(".tar.gz.part")
+    log("打包 rootfs.tar.gz（数分钟）…")
+    with open(tmp, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=6, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tar:
+            for dirpath, dirnames, filenames in os.walk(root):
+                rel_dir = os.path.relpath(dirpath, root)
+                if rel_dir == ".":
+                    rel_dir = ""
+                # 指向目录的符号链接（如 /lib64、/usr/lib64）不会进入遍历，必须单独打包
+                dir_links = sorted(d for d in dirnames if os.path.islink(os.path.join(dirpath, d)))
+                dirnames[:] = sorted(d for d in dirnames if d not in dir_links)
+                names = [os.path.join(rel_dir, d) if rel_dir else d for d in dir_links]
+                names += [os.path.join(rel_dir, n) if rel_dir else n for n in sorted(filenames)]
+                if rel_dir:
+                    names.insert(0, rel_dir)
+                for name in names:
+                    full = root / name
+                    info = tar.gettarinfo(str(full), arcname=name)
+                    info.uid = info.gid = 0
+                    info.uname = info.gname = "root"
+                    info.mtime = 1700000000
+                    if info.isreg():
+                        with open(full, "rb") as f:
+                            tar.addfile(info, f)
+                    else:
+                        tar.addfile(info)
+    tmp.rename(out)
+    log(f"打包完成：{out} ({out.stat().st_size / 1048576:.0f} MB)")
+
+
 def main() -> None:
+    if platform.system() != "Linux" or platform.machine() not in ("x86_64", "AMD64"):
+        raise SystemExit(
+            f"必须在 linux/x86_64 上构建运行时（当前 {platform.system()}/{platform.machine()}）；"
+            "请用 CI 或 Linux 机器/容器运行。"
+        )
     if ROOTFS.exists():
         shutil.rmtree(ROOTFS)
     ROOTFS.mkdir(parents=True)
+
     token = ghcr_token()
     manifest = fetch_json(
         f"/v2/{IMAGE_REPO}/manifests/{AMD64_MANIFEST}", token, "application/vnd.oci.image.manifest.v1+json"
     )
-    if manifest.get("mediaType") not in (
-        "application/vnd.oci.image.manifest.v1+json",
-        "application/vnd.docker.distribution.manifest.v2+json",
-    ):
-        raise SystemExit(f"意外的清单类型：{manifest.get('mediaType')}")
     layers = manifest["layers"]
     log(f"镜像 {IMAGE_TAG} amd64：{len(layers)} 层")
     for layer in layers:
         extract_layer(download_blob(layer["digest"], token), ROOTFS)
 
-    try:
-        pkgs = debian_index()
-        redis_info = add_redis(ROOTFS, pkgs)
-    except Exception as exc:  # 网络问题不阻断整体，但明确记录
-        log(f"Redis 补齐失败：{exc}")
-        redis_info = {"error": str(exc)}
-
+    redis_info = build_redis(ROOTFS)
     verify_arch(ROOTFS)
 
     py = ROOTFS / "usr/local/bin/python3.14"

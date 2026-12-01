@@ -39,9 +39,7 @@ jobs:
             public/runtime/manifest.json
           key: paperless-runtime-3.5.1-amd64
       - name: Build linux/amd64 runtime
-        run: |
-          python3 -m pip install --break-system-packages zstandard
-          python3 scripts/fetch-runtime.py
+        run: python3 scripts/fetch-runtime.py
       - run: acdev check --platform linux
       - run: acdev build
       - name: Inspect package
