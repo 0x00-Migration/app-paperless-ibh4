@@ -104,14 +104,19 @@ def sha256(path: Path) -> str:
 
 
 def _target(root: Path, name: str) -> Path | None:
-    """把 tar 内路径映射到 rootfs 内，拒绝越界。"""
+    """把 tar 内路径映射到 rootfs 内，拒绝越界。
+
+    只做词法归一化，不 resolve()：镜像里的时区库等存在符号链接环，
+    跟随链接会抛 ELOOP。
+    """
     name = name.lstrip("./")
     if not name or name == ".":
         return None
-    p = (root / name).resolve()
-    if not str(p).startswith(str(root.resolve())):
+    base = os.path.abspath(root)
+    p = os.path.normpath(os.path.join(base, name))
+    if p != base and not p.startswith(base + os.sep):
         raise SystemExit(f"非法的归档路径：{name}")
-    return p
+    return Path(p)
 
 
 def extract_layer(blob: Path, root: Path) -> None:
@@ -416,7 +421,9 @@ def main() -> None:
         "layers": [{"digest": l["digest"], "size": l["size"]} for l in layers],
         "python": str(py.relative_to(ROOTFS)) if py.exists() else None,
         "redis": redis_info,
-        "rootfsBytes": sum(f.stat().st_size for f in ROOTFS.rglob("*") if f.is_file() and not f.is_symlink()),
+        "rootfsBytes": sum(
+            f.lstat().st_size for f in ROOTFS.rglob("*") if not f.is_symlink() and f.is_file()
+        ),
     }
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "manifest.json").write_text(json.dumps(info, indent=2) + "\n")

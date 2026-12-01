@@ -383,8 +383,9 @@ async function boot() {
     services.web = {
       name: "web",
       child: null,
+      // 直接让随包 Python 执行 console script，绕开镜像里 /usr/local/bin/python 的绝对 shebang
       args: [
-        pythonBin(), "-m", "granian",
+        pythonBin(), join(RT, "usr/local/bin/granian"),
         "--interface", "asginl", "--ws", "--loop", "uvloop",
         "--host", "127.0.0.1", "--port", String(state.djangoPort),
         "paperless.asgi:application",
@@ -404,7 +405,7 @@ async function boot() {
       name: "worker",
       child: null,
       args: [
-        pythonBin(), "-m", "celery", "-A", "paperless", "worker",
+        pythonBin(), join(RT, "usr/local/bin/celery"), "-A", "paperless", "worker",
         "--loglevel", "INFO", "--concurrency", "1",
         "--without-mingle", "--without-gossip", "--without-beat",
       ],
