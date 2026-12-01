@@ -18,7 +18,7 @@ env:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,13 +37,19 @@ jobs:
             .cache/runtime/blobs
             public/runtime/rootfs.tar.gz
             public/runtime/manifest.json
-          key: paperless-runtime-${{ hashFiles('scripts/fetch-runtime.py') }}
+          key: paperless-runtime-3.5.1-amd64
       - name: Build linux/amd64 runtime
         run: |
           python3 -m pip install --break-system-packages zstandard
           python3 scripts/fetch-runtime.py
       - run: acdev check --platform linux
       - run: acdev build
+      - name: Inspect package
+        run: |
+          echo "package:"; du -sh .acde
+          echo "runtime:"; ls -lh .acde/web/runtime/
+          tar -tzf .acde/web/runtime/rootfs.tar.gz \
+            | grep -E '^usr/(bin/(redis-server|gs|tesseract|unpaper)|local/bin/python3\.14)$' | sort
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-${{ github.sha }}

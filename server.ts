@@ -103,6 +103,7 @@ interface Service {
 }
 
 const services: Record<string, Service> = {}
+let stopping = false
 
 function startService(svc: Service) {
   if (svc.child && svc.child.exitCode === null) return
@@ -128,6 +129,7 @@ function startService(svc: Service) {
   child.on("exit", (code, signal) => {
     log(`${svc.name} 退出 code=${code} signal=${signal}`)
     svc.child = null
+    if (stopping) return
     if (state.phase === "ready" || state.phase === "services" || state.phase === "degraded") {
       if (svc.optional) return
       if (svc.restarts >= 5) {
@@ -152,18 +154,33 @@ function stopAll() {
       /* ignore */
     }
   }
-  setTimeout(() => {
-    for (const svc of Object.values(services)) {
-      const child = svc.child
-      if (child && child.exitCode === null) {
-        try {
-          child.kill("SIGKILL")
-        } catch {
-          /* ignore */
-        }
-      }
+}
+
+function aliveChildren(): ChildProcess[] {
+  return Object.values(services)
+    .map((svc) => svc.child)
+    .filter((c): c is ChildProcess => !!c && c.exitCode === null)
+}
+
+/** 关窗/退出时按序收尾：等子进程退出，避免下次启动抢占 Redis socket。 */
+async function shutdown(code = 0) {
+  stopAll()
+  const deadline = Date.now() + 6000
+  while (aliveChildren().length && Date.now() < deadline) await sleep(150)
+  for (const child of aliveChildren()) {
+    try {
+      child.kill("SIGKILL")
+    } catch {
+      /* ignore */
     }
-  }, 3000).unref?.()
+  }
+  try {
+    rmSync(join(RUN_DIR, "redis.sock"), { force: true })
+  } catch {
+    /* ignore */
+  }
+  await sleep(100)
+  process.exit(code)
 }
 
 // ---------- 运行时环境 ----------
@@ -916,10 +933,10 @@ bootPromise = boot()
 
 process.on("SIGTERM", () => {
   log("收到 SIGTERM，停止子进程")
-  stopAll()
-  setTimeout(() => process.exit(0), 500)
+  stopping = true
+  void shutdown(0)
 })
 process.on("SIGINT", () => {
-  stopAll()
-  setTimeout(() => process.exit(0), 500)
+  stopping = true
+  void shutdown(0)
 })

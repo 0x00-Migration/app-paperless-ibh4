@@ -36,7 +36,7 @@ jobs:
             .cache/runtime/blobs
             public/runtime/rootfs.tar.gz
             public/runtime/manifest.json
-          key: paperless-runtime-${{ hashFiles('scripts/fetch-runtime.py') }}
+          key: paperless-runtime-3.5.1-amd64
 
       - name: Build linux/amd64 runtime
         run: |

@@ -397,7 +397,8 @@ def verify_arch(root: Path) -> None:
                 log(f"提示：缺少 {rel}")
             continue
         try:
-            out = subprocess.run(["file", "-b", str(p)], capture_output=True, text=True).stdout.strip()
+            # -L：跟随符号链接（redis-server 是指向 redis-check-rdb 的链接）
+            out = subprocess.run(["file", "-L", "-b", str(p)], capture_output=True, text=True).stdout.strip()
         except FileNotFoundError:
             log("没有 file(1)，跳过架构检查")
             return
