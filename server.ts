@@ -285,7 +285,8 @@ function baseEnv(): Record<string, string> {
     FONTCONFIG_PATH: join(RT, "etc/fonts"),
     MAGIC: join(RT, "usr/share/misc/magic.mgc"),
   }
-  if (tessdata) env.TESSDATA_PREFIX = join(tessdata, "tessdata")
+  // Tesseract 5 要求 TESSDATA_PREFIX 指向 tessdata 的父目录
+  if (tessdata) env.TESSDATA_PREFIX = tessdata
   if (gs) {
     env.GS_LIB = [
       `${gs}/Resource/Init`,
@@ -363,16 +364,21 @@ async function runOnce(name: string, args: string[], timeoutMs = 600000): Promis
 
 // ---------- 端口 ----------
 
-async function freePort(): Promise<number> {
-  return await new Promise((resolve, reject) => {
+function canBind(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
     const srv = createServer()
-    srv.once("error", reject)
-    srv.listen(0, "127.0.0.1", () => {
-      const addr = srv.address()
-      const port = typeof addr === "object" && addr ? addr.port : 0
-      srv.close(() => resolve(port))
-    })
+    srv.once("error", () => resolve(false))
+    srv.listen(port, "127.0.0.1", () => srv.close(() => resolve(true)))
   })
+}
+
+async function freePort(): Promise<number> {
+  // 某些运行时下 listen(0) 之后取不到实际端口，这里直接用随机端口探测。
+  for (let i = 0; i < 60; i++) {
+    const port = 20000 + Math.floor(Math.random() * 30000)
+    if (await canBind(port)) return port
+  }
+  throw new Error("找不到可用端口")
 }
 
 // ---------- 运行时解包 ----------
@@ -470,15 +476,17 @@ async function boot() {
     // 5) Django Web（127.0.0.1 动态端口）
     state.message = "启动文档服务"
     state.djangoPort = await freePort()
+    log(`文档服务端口：${state.djangoPort}`)
     services.web = {
       name: "web",
       child: null,
       // 直接让随包 Python 执行 console script，绕开镜像里 /usr/local/bin/python 的绝对 shebang
+      // uvicorn 单进程运行，不会像 granian 那样再 exec worker，
+      // 因此不会绕开随包动态加载器。
       args: wrap(pythonBin(), [
-        join(RT, "usr/local/bin/granian"),
-        "--interface", "asginl", "--ws", "--loop", "uvloop",
+        "-m", "uvicorn", "paperless.asgi:application",
         "--host", "127.0.0.1", "--port", String(state.djangoPort),
-        "paperless.asgi:application",
+        "--no-access-log", "--no-server-header",
       ]),
       env: { ...env, PAPERLESS_BIND_ADDR: "127.0.0.1" },
       cwd: DJANGO_CWD,

@@ -215,6 +215,50 @@ def build_redis(root: Path) -> dict:
     return {"version": ver, "builtFrom": REDIS_URL, "sha256": REDIS_SHA256}
 
 
+# ---- ASGI 服务器：uvicorn（纯 Python，单进程，避免 granian 的 worker 再 exec） ----
+
+ASGI_PACKAGES = {
+    "uvicorn": "0.35.0",
+    "h11": "0.16.0",
+    "click": "8.2.1",
+    "websockets": "15.0.1",
+}
+
+
+def install_asgi_server(root: Path) -> dict:
+    import io
+    import zipfile
+
+    sites = list(root.glob("usr/local/lib/python3.*/site-packages"))
+    if not sites:
+        raise SystemExit("找不到 site-packages")
+    site = sites[0]
+    wheels_dir = CACHE / "wheels"
+    wheels_dir.mkdir(parents=True, exist_ok=True)
+    installed = {}
+    for pkg, ver in ASGI_PACKAGES.items():
+        meta = json.load(http(f"https://pypi.org/pypi/{pkg}/{ver}/json"))
+        files = meta["urls"]
+        wheel = next((f for f in files if f["filename"].endswith("-py3-none-any.whl")), None)
+        if wheel is None:
+            wheel = next((f for f in files if f["filename"].endswith(".whl")), None)
+        if wheel is None:
+            raise SystemExit(f"{pkg} {ver} 没有 wheel")
+        dest = wheels_dir / wheel["filename"]
+        if not dest.exists() or sha256(dest) != f"sha256:{wheel['digests']['sha256']}":
+            log(f"下载 {pkg} {ver} …")
+            with http(wheel["url"]) as r, open(dest, "wb") as f:
+                shutil.copyfileobj(r, f, 1 << 20)
+            if sha256(dest) != f"sha256:{wheel['digests']['sha256']}":
+                dest.unlink(missing_ok=True)
+                raise SystemExit(f"{pkg} wheel 校验失败")
+        with zipfile.ZipFile(dest) as zf:
+            zf.extractall(site)
+        installed[pkg] = ver
+    log(f"ASGI: uvicorn {installed.get('uvicorn')}")
+    return installed
+
+
 # ---- 校验与打包 -----------------------------------------------------------
 
 def verify_arch(root: Path) -> None:
@@ -305,6 +349,7 @@ def main() -> None:
         extract_layer(download_blob(layer["digest"], token), ROOTFS)
 
     redis_info = build_redis(ROOTFS)
+    asgi_info = install_asgi_server(ROOTFS)
     verify_arch(ROOTFS)
 
     py = ROOTFS / "usr/local/bin/python3.14"
@@ -318,6 +363,7 @@ def main() -> None:
         "layers": [{"digest": l["digest"], "size": l["size"]} for l in layers],
         "python": str(py.relative_to(ROOTFS)) if py.exists() else None,
         "redis": redis_info,
+        "asgi": asgi_info,
         "rootfsBytes": sum(
             f.lstat().st_size for f in ROOTFS.rglob("*") if not f.is_symlink() and f.is_file()
         ),
