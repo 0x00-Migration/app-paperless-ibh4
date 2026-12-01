@@ -101,7 +101,7 @@ interface Service {
   env: Record<string, string>
   cwd: string
   restarts: number
-  lastStart: number
+  startedAt: number
   optional?: boolean
 }
 
@@ -110,10 +110,7 @@ let stopping = false
 
 function startService(svc: Service) {
   if (svc.child && svc.child.exitCode === null) return
-  const now = Date.now()
-  if (now - svc.lastStart < 1500) svc.restarts++
-  else svc.restarts = 0
-  svc.lastStart = now
+  svc.startedAt = Date.now()
   log(`启动 ${svc.name}: ${svc.args.slice(0, 6).join(" ")}`)
   const child = spawn(svc.args[0], svc.args.slice(1), {
     cwd: svc.cwd,
@@ -132,6 +129,8 @@ function startService(svc: Service) {
   child.on("exit", (code, signal) => {
     log(`${svc.name} 退出 code=${code} signal=${signal}`)
     svc.child = null
+    // 跑满 60 秒才算“稳定运行”，否则累计连续崩溃次数
+    svc.restarts = Date.now() - svc.startedAt > 60000 ? 0 : svc.restarts + 1
     if (stopping) return
     if (state.phase === "ready" || state.phase === "services" || state.phase === "degraded") {
       if (svc.optional) return
@@ -448,7 +447,7 @@ async function boot() {
       env: baseEnv(),
       cwd: DIRS.redis,
       restarts: 0,
-      lastStart: 0,
+      startedAt: 0,
     }
     startService(services.redis)
     await waitForPath(join(RUN_DIR, "redis.sock"), 30000)
@@ -495,7 +494,7 @@ async function boot() {
       env: { ...env, PAPERLESS_BIND_ADDR: "127.0.0.1" },
       cwd: DJANGO_CWD,
       restarts: 0,
-      lastStart: 0,
+      startedAt: 0,
     }
     startService(services.web)
     await waitForHttp(`http://127.0.0.1:${state.djangoPort}/accounts/login/`, 180000)
@@ -509,14 +508,15 @@ async function boot() {
       args: wrap(pythonBin(), [
         join(RT, "usr/local/bin/celery"), "-A", "paperless", "worker",
         "--loglevel", "INFO", "--concurrency", "1",
-        "--without-mingle", "--without-gossip", "--without-beat",
+        "--without-mingle", "--without-gossip",
       ]),
       env,
       cwd: DJANGO_CWD,
       restarts: 0,
-      lastStart: 0,
+      startedAt: 0,
     }
     startService(services.worker)
+    await waitForWorkerReady()
     mark("worker")
 
     // 7) 可选：目录消费者
@@ -528,7 +528,7 @@ async function boot() {
         env,
         cwd: DJANGO_CWD,
         restarts: 0,
-        lastStart: 0,
+        startedAt: 0,
         optional: true,
       }
       startService(services.consumer)
@@ -584,6 +584,19 @@ async function waitForHttp(url: string, timeoutMs: number): Promise<void> {
     }
     if (Date.now() - started > timeoutMs) throw new Error(`等待 ${url} 超时`)
     await sleep(500)
+  }
+}
+
+/** Celery worker 打印 “celery@… ready.” 才算真正连上 broker，能消费 OCR 任务。 */
+async function waitForWorkerReady(timeoutMs = 120000): Promise<void> {
+  const started = Date.now()
+  for (;;) {
+    if (logs.some((line) => line.includes("[worker]") && line.includes("ready."))) return
+    if (state.phase === "error") throw new Error(state.error || "启动失败")
+    if (Date.now() - started > timeoutMs) {
+      throw new Error("任务 worker 未就绪，OCR 任务不会被执行（详见日志）")
+    }
+    await sleep(300)
   }
 }
 

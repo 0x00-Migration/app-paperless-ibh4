@@ -42,7 +42,7 @@ Star Hunter 比赛作品 · 参赛账号 `ibh4` · 应用 ID `paperless` · 目�
    │  同源 fetch / WebSocket
    ▼
 Bun 后端（acde 私有 Unix socket）
-   ├── HTTP/WS 反向代理 → granian (Django ASGI)  127.0.0.1:<动态端口>
+   ├── HTTP/WS 反向代理 → uvicorn (Django ASGI)  127.0.0.1:<动态端口>
    ├── Celery worker（--concurrency 1，一次一份文档）  Redis broker
    └── Redis 8.0.2（应用私有 Unix socket：<数据目录>/run/redis.sock）
 ```

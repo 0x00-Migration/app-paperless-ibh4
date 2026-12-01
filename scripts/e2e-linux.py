@@ -85,8 +85,11 @@ def wait_ready(sock: str, timeout: float = 1800) -> dict:
                 last = f"{info.get('phase')}: {info.get('message')}"
                 if info.get("phase") == "ready":
                     return info
-                if info.get("phase") == "error":
-                    raise SystemExit(f"后端启动失败：{info.get('error')}\n" + "\n".join(info.get("logs", [])[-20:]))
+                if info.get("phase") in ("error", "degraded"):
+                    raise SystemExit(
+                        f"后端启动失败（{info.get('phase')}）：{info.get('error') or info.get('message')}\n"
+                        + "\n".join(info.get("logs", [])[-20:]),
+                    )
         except (FileNotFoundError, ConnectionRefusedError, socket.error):
             pass
         time.sleep(1)
