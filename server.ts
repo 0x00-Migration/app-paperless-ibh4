@@ -12,7 +12,17 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process"
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs"
 import { createServer } from "node:net"
 import { dirname, join } from "node:path"
 
@@ -321,6 +331,7 @@ async function boot() {
     mkdirSync(RUN_DIR, { recursive: true })
     mkdirSync(TMP_DIR, { recursive: true })
     for (const dir of Object.values(DIRS)) mkdirSync(dir, { recursive: true })
+    mkdirSync(join(DATA, "inbox"), { recursive: true })
     for (const sub of ["index", "documents/originals", "documents/thumbnails"]) {
       mkdirSync(join(DIRS.data, sub), { recursive: true })
     }
@@ -594,19 +605,198 @@ async function proxy(req: Request, url: URL): Promise<Response> {
   try {
     const res = await fetch(target, init)
     const out = new Headers()
+    // set-cookie 必须逐条追加；合并成一个头会让浏览器只保留最后一个 cookie
+    const cookies: string[] =
+      typeof (res.headers as any).getSetCookie === "function" ? (res.headers as any).getSetCookie() : []
     for (const [key, value] of res.headers) {
-      if (HOP_BY_HOP.has(key.toLowerCase())) continue
-      if (key.toLowerCase() === "location") {
+      const lower = key.toLowerCase()
+      if (lower === "set-cookie" || HOP_BY_HOP.has(lower)) continue
+      if (lower === "location") {
         out.set(key, value.replace(`http://127.0.0.1:${state.djangoPort}`, "").replace(`http://acde.local`, "") || "/")
       } else {
         out.set(key, value)
       }
     }
+    for (const cookie of cookies) out.append("set-cookie", cookie)
     return new Response(res.body, { status: res.status, statusText: res.statusText, headers: out })
   } catch (err) {
     log(`代理失败 ${url.pathname}: ${(err as Error).message}`)
     return new Response("后端服务不可用", { status: 502, headers: { "content-type": "text/plain; charset=utf-8" } })
   }
+}
+
+// ---------- 可调用动作（actions） ----------
+//
+// acdev 0.1.3 的清单 schema 还没有 actions 字段，这里用同源 HTTP 端点提供等价能力，
+// 鉴权沿用 Paperless 的 DRF Token（Authorization: Token <token>），权限由 Django 校验。
+
+const MATCHING_ALGORITHMS: Record<string, number> = {
+  none: 0, any: 1, all: 2, exact: 3, regex: 4, fuzzy: 5, auto: 6,
+}
+
+const INBOX = join(DATA, "inbox")
+
+const ACTION_SCHEMA = {
+  actions: [
+    {
+      name: "search_documents",
+      description: "按正文/标题关键词搜索文档，返回可打开文档的 ID",
+      input: { query: "string", page_size: "number?" },
+    },
+    {
+      name: "import_scanned_document",
+      description: "导入应用收件箱中已选取的扫描件（resource_id 由 resources 端点发现）",
+      input: { resource_id: "string" },
+    },
+    {
+      name: "set_document_metadata",
+      description: "修改文档的标签/通讯方/文档类型",
+      input: { document_id: "number", tags: "number[]?", correspondent: "number?", document_type: "number?" },
+    },
+    {
+      name: "create_tag_rule",
+      description: "创建标签匹配规则（含正文/名称匹配算法）",
+      input: { name: "string", match: "string", algorithm: "any|all|exact|regex|fuzzy?", is_insensitive: "boolean?" },
+    },
+  ],
+  auth: "Authorization: Token <Paperless API token>",
+  resources: "GET /__paperless/actions/resources 列出收件箱文件与可用的 resource_id",
+}
+
+async function djangoApi(token: string, method: string, path: string, payload?: unknown): Promise<{ status: number; body: any }> {
+  const headers: Record<string, string> = {
+    host: "acde.local",
+    accept: "application/json",
+    authorization: token,
+  }
+  let body: BodyInit | undefined
+  if (payload !== undefined) {
+    headers["content-type"] = "application/json"
+    body = JSON.stringify(payload)
+  }
+  const res = await fetch(`http://127.0.0.1:${state.djangoPort}${path}`, { method, headers, body })
+  const text = await res.text()
+  let parsed: any = text
+  try {
+    parsed = text ? JSON.parse(text) : null
+  } catch {
+    /* 保留文本 */
+  }
+  return { status: res.status, body: parsed }
+}
+
+async function uploadToDjango(token: string, filename: string, content: Uint8Array): Promise<{ status: number; body: any }> {
+  const form = new FormData()
+  form.append("document", new Blob([content], { type: "application/pdf" }), filename)
+  form.append("from_webui", "false")
+  const res = await fetch(`http://127.0.0.1:${state.djangoPort}/api/documents/post_document/`, {
+    method: "POST",
+    headers: { host: "acde.local", authorization: token },
+    body: form,
+  })
+  const text = await res.text()
+  let parsed: any = text
+  try {
+    parsed = text ? JSON.parse(text) : null
+  } catch {
+    /* 保留文本 */
+  }
+  return { status: res.status, body: parsed }
+}
+
+async function handleAction(req: Request, url: URL): Promise<Response> {
+  const token = req.headers.get("authorization") || ""
+  if (!token) {
+    return Response.json({ error: "缺少 Authorization: Token <token>" }, { status: 401 })
+  }
+  if (url.pathname === "/__paperless/actions" || url.pathname === "/__paperless/actions/") {
+    return Response.json(ACTION_SCHEMA)
+  }
+  if (url.pathname === "/__paperless/actions/resources") {
+    mkdirSync(INBOX, { recursive: true })
+    const resources = readdirSync(INBOX)
+      .filter((name) => !name.startsWith("."))
+      .map((name) => {
+        let size = 0
+        try {
+          size = statSync(join(INBOX, name)).size
+        } catch {
+          /* 已被移除 */
+        }
+        return { resource_id: name, name, size }
+      })
+    return Response.json({ directory: INBOX, resources })
+  }
+
+  const name = url.pathname.replace("/__paperless/actions/", "").replace(/\/$/, "")
+  let payload: any = {}
+  if (req.method === "POST") {
+    try {
+      payload = await req.json()
+    } catch {
+      return Response.json({ error: "请求体必须是 JSON" }, { status: 400 })
+    }
+  }
+
+  if (name === "search_documents") {
+    const query = String(payload.query || "")
+    const size = Number(payload.page_size || 25)
+    const res = await djangoApi(token, "GET", `/api/documents/?query=${encodeURIComponent(query)}&page_size=${size}`)
+    if (res.status !== 200) return Response.json(res.body, { status: res.status })
+    return Response.json({
+      count: res.body?.count ?? 0,
+      documents: (res.body?.results ?? []).map((d: any) => ({
+        id: d.id,
+        title: d.title,
+        created: d.created,
+        correspondent: d.correspondent,
+        document_type: d.document_type,
+        tags: d.tags,
+      })),
+    })
+  }
+
+  if (name === "import_scanned_document") {
+    const id = String(payload.resource_id || "")
+    if (!id || id.includes("/") || id.includes("..")) {
+      return Response.json({ error: "resource_id 不合法" }, { status: 400 })
+    }
+    const path = join(INBOX, id)
+    if (!existsSync(path)) return Response.json({ error: `收件箱中没有 ${id}` }, { status: 404 })
+    const content = readFileSync(path)
+    const res = await uploadToDjango(token, id, new Uint8Array(content))
+    return Response.json({ resource_id: id, task_id: res.body, accepted: res.status === 200 || res.status === 201 }, {
+      status: res.status,
+    })
+  }
+
+  if (name === "set_document_metadata") {
+    const documentId = Number(payload.document_id)
+    if (!documentId) return Response.json({ error: "document_id 必填" }, { status: 400 })
+    const body: Record<string, unknown> = {}
+    for (const key of ["tags", "correspondent", "document_type", "title"] as const) {
+      if (payload[key] !== undefined) body[key] = payload[key]
+    }
+    if (!Object.keys(body).length) return Response.json({ error: "没有要修改的字段" }, { status: 400 })
+    const res = await djangoApi(token, "PATCH", `/api/documents/${documentId}/`, body)
+    return Response.json(res.body, { status: res.status })
+  }
+
+  if (name === "create_tag_rule") {
+    const tagName = String(payload.name || "").trim()
+    const match = String(payload.match || "").trim()
+    if (!tagName) return Response.json({ error: "name 必填" }, { status: 400 })
+    const algorithm = MATCHING_ALGORITHMS[String(payload.algorithm || "any")] ?? 1
+    const res = await djangoApi(token, "POST", "/api/tags/", {
+      name: tagName,
+      matching_algorithm: algorithm,
+      match,
+      is_insensitive: payload.is_insensitive !== false,
+    })
+    return Response.json(res.body, { status: res.status })
+  }
+
+  return Response.json({ error: `未知动作 ${name}` }, { status: 404 })
 }
 
 // ---------- 请求入口 ----------
@@ -641,7 +831,16 @@ async function handle(req: Request, server?: any): Promise<Response | undefined>
     return state.needsSetup ? setupPage() : new Response(null, { status: 303, headers: { location: "/" } })
   }
 
-  if (state.phase !== "ready" && state.phase !== "degraded") return statusPage()
+  if (state.phase !== "ready" && state.phase !== "degraded") {
+    if (url.pathname.startsWith("/__paperless/actions")) {
+      return Response.json({ error: "服务尚未就绪", phase: state.phase }, { status: 503 })
+    }
+    return statusPage()
+  }
+
+  if (url.pathname.startsWith("/__paperless/actions")) {
+    return await handleAction(req, url)
+  }
 
   if (state.needsSetup && url.pathname !== "/accounts/login/" && url.pathname !== "/accounts/login") {
     return setupPage()

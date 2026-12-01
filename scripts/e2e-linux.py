@@ -246,7 +246,7 @@ def main() -> int:
         status, headers, body = form(
             client,
             "/accounts/login/",
-            {"username": "admin", "password": password, "csrfmiddlewaretoken": client.csrf, "next": "/dashboard"},
+            {"login": "admin", "password": password, "csrfmiddlewaretoken": client.csrf, "next": "/dashboard"},
         )
         if status not in (302, 303) or "/accounts/login" in headers.get("location", ""):
             raise SystemExit(f"登录失败：HTTP {status} -> {headers.get('location')} {body[:200]!r}")
@@ -368,7 +368,7 @@ def main() -> int:
         status, headers, body = form(
             client,
             "/accounts/login/",
-            {"username": "admin", "password": password, "csrfmiddlewaretoken": client.csrf, "next": "/dashboard"},
+            {"login": "admin", "password": password, "csrfmiddlewaretoken": client.csrf, "next": "/dashboard"},
         )
         if status not in (302, 303):
             raise SystemExit("重启后登录失败")

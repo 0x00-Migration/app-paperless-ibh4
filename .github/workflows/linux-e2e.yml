@@ -55,7 +55,7 @@ jobs:
         with:
           name: e2e-logs-${{ github.sha }}
           path: |
+            /tmp/paperless-e2e/**/*.log
             /tmp/paperless-e2e/*.log
-            /tmp/paperless-e2e/logs/*.log
           if-no-files-found: ignore
           retention-days: 14

@@ -264,7 +264,9 @@ def extract_deb(path: Path, root: Path) -> list[str]:
 
     written: list[str] = []
     with tarfile.open(fileobj=stream, mode="r:*") as tar:
-        for m in tar.getmembers():
+        members = tar.getmembers()
+        # 普通文件
+        for m in members:
             if not m.isfile():
                 continue
             name = m.name.lstrip("./")
@@ -281,6 +283,26 @@ def extract_deb(path: Path, root: Path) -> list[str]:
                 shutil.copyfileobj(src, f)
             os.chmod(dest, m.mode & 0o777)
             written.append(name)
+        # 符号链接与硬链接（Redis 的 redis-server 就是硬链接，不能漏）
+        for m in members:
+            name = m.name.lstrip("./")
+            if name in ("", ".", "./"):
+                continue
+            dest = root / name
+            if dest.exists() or os.path.islink(dest):
+                continue
+            if m.issym():
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(m.linkname, dest)
+                written.append(name)
+            elif m.islnk():
+                src = root / m.linkname.lstrip("./")
+                if not src.exists():
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dest)  # 用复制代替硬链接，避免跨设备/权限问题
+                os.chmod(dest, m.mode & 0o777)
+                written.append(name)
     return written
 
 
@@ -356,19 +378,23 @@ def verify_arch(root: Path) -> None:
     import subprocess
 
     keys = [
-        "usr/local/bin/python3.14",
-        "usr/bin/redis-server",
-        "usr/bin/gs",
-        "usr/bin/tesseract",
-        "usr/bin/unpaper",
-        "usr/bin/qpdf",
-        "usr/bin/pdftoppm",
+        ("usr/local/bin/python3.14", True),
+        ("usr/bin/redis-server", True),
+        ("usr/bin/gs", True),
+        ("usr/bin/tesseract", True),
+        ("usr/bin/unpaper", False),
+        ("usr/bin/qpdf", False),
+        ("usr/bin/pdftoppm", False),
     ]
     bad: list[str] = []
-    for rel in keys:
+    for rel, required in keys:
         p = root / rel
         if not p.exists():
-            log(f"提示：缺少 {rel}")
+            if required:
+                bad.append(rel)
+                log(f"FAIL 缺少必需组件 {rel}")
+            else:
+                log(f"提示：缺少 {rel}")
             continue
         try:
             out = subprocess.run(["file", "-b", str(p)], capture_output=True, text=True).stdout.strip()
@@ -379,8 +405,14 @@ def verify_arch(root: Path) -> None:
         log(f"{'ok  ' if ok else 'FAIL'} {rel}: {out}")
         if not ok:
             bad.append(rel)
+    eng = list(root.glob("usr/share/tesseract-ocr/*/tessdata/eng.traineddata"))
+    if not eng:
+        bad.append("tessdata/eng.traineddata")
+        log("FAIL 缺少英文 OCR 语言包")
+    else:
+        log(f"ok   语言包 {eng[0].relative_to(root)}")
     if bad:
-        raise SystemExit("架构检查失败：" + ", ".join(bad))
+        raise SystemExit("运行时检查失败：" + ", ".join(bad))
 
 
 def main() -> None:
