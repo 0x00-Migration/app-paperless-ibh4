@@ -14,8 +14,11 @@
 import { spawn, type ChildProcess } from "node:child_process"
 import {
   appendFileSync,
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
+  readSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -202,6 +205,39 @@ function pythonBin(): string {
   return cands.length ? join(bin, cands[cands.length - 1]) : ""
 }
 
+function libPath(): string {
+  return [
+    join(RT, "usr/lib/x86_64-linux-gnu"),
+    join(RT, "lib/x86_64-linux-gnu"),
+    join(RT, "lib"),
+    join(RT, "usr/local/lib"),
+  ].join(":")
+}
+
+/**
+ * 随包的动态加载器。
+ *
+ * 关键：直接执行 ELF 时，内核用的是宿主机的 /lib64/ld-linux（PT_INTERP），
+ * 与我们通过 LD_LIBRARY_PATH 提供的 glibc 版本不一致，会崩溃。
+ * 因此所有原生程序都显式用随包加载器启动。
+ */
+function loaderPath(): string {
+  const candidates = [
+    join(RT, "usr/lib64/ld-linux-x86-64.so.2"),
+    join(RT, "lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"),
+    join(RT, "lib64/ld-linux-x86-64.so.2"),
+    join(RT, "lib/ld-linux-x86-64.so.2"),
+  ]
+  return candidates.find((p) => existsSync(p)) || ""
+}
+
+/** 用随包加载器运行某个 ELF。 */
+function wrap(bin: string, args: string[]): string[] {
+  const ldso = loaderPath()
+  if (!ldso) return [bin, ...args]
+  return [ldso, "--library-path", libPath(), bin, ...args]
+}
+
 function secretKey(): string {
   const file = join(DATA, "secret_key")
   if (existsSync(file)) return readFileSync(file, "utf8").trim()
@@ -218,20 +254,14 @@ function baseEnv(): Record<string, string> {
   const gs = detect("usr/share/ghostscript")
   // 系统库放前面：Debian 的 redis/gs/tesseract 必须用镜像自带的 libssl 等；
   // 随包 Python 的扩展通过其自身 RPATH 找 usr/local/lib，不依赖这里的顺序。
-  const libPath = [
-    join(RT, "usr/lib/x86_64-linux-gnu"),
-    join(RT, "lib/x86_64-linux-gnu"),
-    join(RT, "lib"),
-    join(RT, "usr/local/lib"),
-  ].join(":")
   const env: Record<string, string> = {
     ...(process.env as Record<string, string>),
     HOME: DIRS.home,
     TMPDIR: TMP_DIR,
     LANG: "C.UTF-8",
     LC_ALL: "C.UTF-8",
-    PATH: `${join(RT, "usr/local/bin")}:${join(RT, "usr/bin")}:${join(RT, "bin")}:/usr/local/bin:/usr/bin:/bin`,
-    LD_LIBRARY_PATH: libPath,
+    PATH: `${join(DATA, "bin")}:${join(RT, "usr/local/bin")}:${join(RT, "usr/bin")}:${join(RT, "bin")}:/usr/local/bin:/usr/bin:/bin`,
+    LD_LIBRARY_PATH: libPath(),
     PYTHONHOME: join(RT, "usr/local"),
     PYTHONPATH: join(RT, "usr/src/paperless/src"),
     PYTHONUNBUFFERED: "1",
@@ -274,15 +304,45 @@ function baseEnv(): Record<string, string> {
 
 const DJANGO_CWD = join(RT, "usr/src/paperless/src")
 
-function pyArgs(env: Record<string, string>, args: string[]): string[] {
-  return [pythonBin(), ...args]
+/**
+ * 在数据目录生成 PATH 垫片：ocrmypdf 会按名字调用 gs/tesseract/unpaper 等，
+ * 这些程序同样必须经随包加载器启动。
+ */
+function installShims() {
+  const ldso = loaderPath()
+  if (!ldso) return
+  const dir = join(DATA, "bin")
+  mkdirSync(dir, { recursive: true })
+  const libs = libPath()
+  for (const sub of ["usr/local/bin", "usr/bin"]) {
+    const srcDir = join(RT, sub)
+    if (!existsSync(srcDir)) continue
+    for (const name of readdirSync(srcDir)) {
+      const target = join(srcDir, name)
+      let isElf = false
+      try {
+        const fd = openSync(target, "r")
+        const buf = Buffer.alloc(4)
+        readSync(fd, buf, 0, 4, 0)
+        closeSync(fd)
+        isElf = buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46
+      } catch {
+        continue
+      }
+      if (!isElf) continue
+      const script = `#!/bin/sh\nexec "${ldso}" --library-path "${libs}" "${target}" "$@"\n`
+      writeFileSync(join(dir, name), script, { mode: 0o755 })
+    }
+  }
+  log("已生成原生工具垫片")
 }
 
 async function runOnce(name: string, args: string[], timeoutMs = 600000): Promise<{ code: number; output: string }> {
   const env = baseEnv()
   log(`执行 ${name}: ${args.join(" ")}`)
   return await new Promise((resolve) => {
-    const child = spawn(pythonBin(), args, { cwd: DJANGO_CWD, env })
+    const cmd = wrap(pythonBin(), args)
+    const child = spawn(cmd[0], cmd.slice(1), { cwd: DJANGO_CWD, env })
     let out = ""
     const onData = (b: Buffer) => {
       const text = b.toString()
@@ -357,6 +417,7 @@ async function boot() {
     log(`应用数据目录：${DATA}`)
 
     await ensureRuntime()
+    installShims()
 
     // 1) Redis（私有 Unix socket）
     state.phase = "services"
@@ -366,15 +427,14 @@ async function boot() {
     services.redis = {
       name: "redis",
       child: null,
-      args: [
-        redisBin,
+      args: wrap(redisBin, [
         "--port", "0",
         "--unixsocket", join(RUN_DIR, "redis.sock"),
         "--unixsocketperm", "700",
         "--dir", DIRS.redis,
         "--save", "",
         "--appendonly", "no",
-      ],
+      ]),
       env: baseEnv(),
       cwd: DIRS.redis,
       restarts: 0,
@@ -414,12 +474,12 @@ async function boot() {
       name: "web",
       child: null,
       // 直接让随包 Python 执行 console script，绕开镜像里 /usr/local/bin/python 的绝对 shebang
-      args: [
-        pythonBin(), join(RT, "usr/local/bin/granian"),
+      args: wrap(pythonBin(), [
+        join(RT, "usr/local/bin/granian"),
         "--interface", "asginl", "--ws", "--loop", "uvloop",
         "--host", "127.0.0.1", "--port", String(state.djangoPort),
         "paperless.asgi:application",
-      ],
+      ]),
       env: { ...env, PAPERLESS_BIND_ADDR: "127.0.0.1" },
       cwd: DJANGO_CWD,
       restarts: 0,
@@ -434,11 +494,11 @@ async function boot() {
     services.worker = {
       name: "worker",
       child: null,
-      args: [
-        pythonBin(), join(RT, "usr/local/bin/celery"), "-A", "paperless", "worker",
+      args: wrap(pythonBin(), [
+        join(RT, "usr/local/bin/celery"), "-A", "paperless", "worker",
         "--loglevel", "INFO", "--concurrency", "1",
         "--without-mingle", "--without-gossip", "--without-beat",
-      ],
+      ]),
       env,
       cwd: DJANGO_CWD,
       restarts: 0,
@@ -452,7 +512,7 @@ async function boot() {
       services.consumer = {
         name: "consumer",
         child: null,
-        args: [pythonBin(), "manage.py", "document_consumer", "--skip-checks"],
+        args: wrap(pythonBin(), ["manage.py", "document_consumer", "--skip-checks"]),
         env,
         cwd: DJANGO_CWD,
         restarts: 0,
@@ -575,7 +635,8 @@ async function createAdmin(form: FormData): Promise<string> {
   if (password !== password2) return "两次输入的密码不一致"
   const env = baseEnv()
   const res = await new Promise<{ code: number; output: string }>((resolve) => {
-    const child = spawn(pythonBin(), ["manage.py", "manage_superuser"], {
+    const cmd = wrap(pythonBin(), ["manage.py", "manage_superuser"])
+    const child = spawn(cmd[0], cmd.slice(1), {
       cwd: DJANGO_CWD,
       env: {
         ...env,
