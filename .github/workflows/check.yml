@@ -26,8 +26,16 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       - name: Install acdev
         run: |
-          curl -fsSL https://pkgs.dopame.ai/acdev/install.sh | sh -s -- --version "$ACDEV_VERSION" --no-modify-path
+          set -o pipefail
+          for i in 1 2 3 4 5; do
+            if curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
+              https://pkgs.dopame.ai/acdev/install.sh | sh -s -- --version "$ACDEV_VERSION" --no-modify-path; then
+              break
+            fi
+            echo "acdev install attempt $i failed, retrying"; sleep 5
+          done
           echo "$HOME/.acdev/bin" >> "$GITHUB_PATH"
+          test -x "$HOME/.acdev/bin/acdev" || { echo "acdev install failed"; exit 1; }
       - run: acdev --version
       - run: bun install --frozen-lockfile
       - name: Cache linux/amd64 runtime
