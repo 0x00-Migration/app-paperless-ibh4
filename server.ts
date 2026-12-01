@@ -248,9 +248,22 @@ function secretKey(): string {
   return key
 }
 
+/** Tesseract 5 的 TESSDATA_PREFIX 要指向 tessdata 目录本身。 */
+function tessdataDir(): string {
+  const plain = join(RT, "usr/share/tessdata")
+  if (existsSync(plain)) return plain
+  const base = join(RT, "usr/share/tesseract-ocr")
+  if (!existsSync(base)) return ""
+  for (const v of readdirSync(base).sort().reverse()) {
+    const cand = join(base, v, "tessdata")
+    if (existsSync(cand)) return cand
+  }
+  return ""
+}
+
 function baseEnv(): Record<string, string> {
   const py = pythonBin()
-  const tessdata = detect("usr/share/tesseract-ocr")
+  const tessdata = tessdataDir()
   const gs = detect("usr/share/ghostscript")
   // 系统库放前面：Debian 的 redis/gs/tesseract 必须用镜像自带的 libssl 等；
   // 随包 Python 的扩展通过其自身 RPATH 找 usr/local/lib，不依赖这里的顺序。
@@ -284,7 +297,6 @@ function baseEnv(): Record<string, string> {
     FONTCONFIG_PATH: join(RT, "etc/fonts"),
     MAGIC: join(RT, "usr/share/misc/magic.mgc"),
   }
-  // Tesseract 5 要求 TESSDATA_PREFIX 指向 tessdata 的父目录
   if (tessdata) env.TESSDATA_PREFIX = tessdata
   if (gs) {
     env.GS_LIB = [

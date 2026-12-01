@@ -265,6 +265,28 @@ def probe_runtime(data: Path) -> None:
                 )
 
 
+def probe_tessdata(data: Path, rt: Path) -> None:
+    base = rt / "usr/share/tesseract-ocr"
+    if not base.exists():
+        log("语言包探针：找不到 tesseract-ocr 目录")
+        return
+    shim_ts = data / "bin" / "tesseract"
+    for td in sorted(base.glob("*/tessdata")):
+        trained = list(td.glob("*.traineddata"))
+        log(f"语言包探针：{td} 含 {[p.name for p in trained][:6]}")
+        for label, prefix in (("parent", td.parent), ("tessdata", td)):
+            run = subprocess.run(
+                [str(shim_ts), "--list-langs"],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "TESSDATA_PREFIX": str(prefix)},
+            )
+            log(
+                f"语言包探针 TESSDATA_PREFIX={label} rc={run.returncode} "
+                f"{(run.stdout + run.stderr).strip()[:300]}",
+            )
+
+
 def dump_logs(data: Path) -> None:
     """把运行日志复制到仓库内目录（CI artifact 只允许工作区内路径），并打印末尾。"""
     out = ROOT / ".e2e-logs"
@@ -339,6 +361,7 @@ def main() -> int:
         timings["boot"] = round(time.time() - t0, 1)
         log(f"后端就绪，用时 {timings['boot']} 秒；内部阶段 {info.get('timings')}")
         probe_runtime(data)
+        probe_tessdata(data, data / "runtime" / "rootfs")
 
         client = Client(sock)
 
