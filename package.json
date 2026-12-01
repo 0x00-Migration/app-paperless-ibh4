@@ -1,11 +1,12 @@
 {
-  "name": "my-app",
+  "name": "paperless",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "acdev dev",
     "build": "acdev build",
-    "check": "acdev check"
+    "check": "acdev check",
+    "runtime": "python3 scripts/fetch-runtime.py"
   },
   "devDependencies": {
     "@acde/api": "https://pkgs.dopame.ai/acdev/0.1.3/acde-api-0.1.3.tar.gz"

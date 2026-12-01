@@ -1,0 +1,24 @@
+本应用是 Paperless-ngx 的 Dopame OS 打包移植（Star Hunter 比赛，参赛账号 ibh4）。
+
+上游项目
+  paperless-ngx v3.5.1
+  https://github.com/paperless-ngx/paperless-ngx
+  Copyright (c) paperless-ngx contributors
+  License: GNU General Public License v3.0 only (见 LICENSE)
+
+本仓库新增的部分（未改动上游 Python 源码）
+  server.ts                  薄 Bun 后端：进程编排、同源反向代理、首次启动引导
+  scripts/fetch-runtime.py   拉取并打包 linux/amd64 运行时（上游镜像 rootfs + Redis）
+  acde.config.jsonc          Dopame 应用清单
+
+运行时组成
+  - 上游官方镜像 ghcr.io/paperless-ngx/paperless-ngx:3.5.1（linux/amd64）
+    digest sha256:f477d12a1ff8740d9a32bccc50814cd7740bf00d5e2694c294ae0334bb956539
+    内含 Debian trixie 系统库、Python 3.14、Django、Celery、granian、
+    OCRmyPDF、Tesseract 5、Ghostscript、unpaper、qpdf、poppler 等
+  - redis-server（Debian trixie 包，见 public/runtime/manifest.json 记录的实际版本）
+  - 各组件遵循其各自的许可证；Debian 软件包的版权信息位于 rootfs 的
+    /usr/share/doc/<package>/copyright
+
+分发说明
+  本应用以 GPL-3.0 分发；完整对应源码可从上游 v3.5.1 标签与本仓库构建脚本获得。
