@@ -155,19 +155,52 @@ def upload(client: Client, pdf: Path) -> str:
     return str(task_id).strip('"')
 
 
-def wait_task(client: Client, task_id: str, timeout: float = 900) -> None:
+def wait_task(client: Client, task_id: str, timeout: float = 900, label: str = "") -> dict:
+    """轮询 /api/tasks/?task_id= 直到终态。
+
+    注意：Paperless v3 的 status 是 "pending"/"started"/"success"/"failure"/"revoked"（小写）。
+    """
     started = time.time()
+    last_state = ""
     while time.time() - started < timeout:
         status, data = api(client, "GET", f"/api/tasks/?task_id={urllib.parse.quote(task_id)}")
         results = (data or {}).get("results", []) if isinstance(data, dict) else []
         if results:
-            state = results[0].get("status")
-            if state == "SUCCESS":
-                return
-            if state == "FAILURE":
-                raise SystemExit(f"任务失败：{results[0].get('result')}")
+            item = results[0]
+            state = str(item.get("status") or "").lower()
+            if state != last_state:
+                suffix = f"（{label}）" if label else ""
+                log(f"任务 {task_id[:8]} 状态 {state or '?'}{suffix}")
+                last_state = state
+            if state == "success":
+                return item
+            if state in ("failure", "revoked"):
+                detail = item.get("result_data") or item.get("result") or item
+                raise SystemExit(
+                    f"任务失败（{state}）：{json.dumps(detail, ensure_ascii=False)[:1500]}",
+                )
         time.sleep(2)
-    raise SystemExit(f"等待任务 {task_id} 超时")
+    status, data = api(client, "GET", f"/api/tasks/?task_id={urllib.parse.quote(task_id)}")
+    log(f"超时诊断 task_id={task_id} HTTP {status}：{json.dumps(data, ensure_ascii=False)[:1500]}")
+    status, all_tasks = api(client, "GET", "/api/tasks/")
+    log(f"超时诊断 全部任务 HTTP {status}：{json.dumps(all_tasks, ensure_ascii=False)[:1500]}")
+    raise SystemExit(f"等待任务 {task_id} 超时（最后状态 {last_state or '无记录'}）")
+
+
+def dump_logs(data: Path) -> None:
+    """把运行日志复制到仓库内目录（CI artifact 只允许工作区内路径），并打印末尾。"""
+    out = ROOT / ".e2e-logs"
+    out.mkdir(exist_ok=True)
+    for rel in ("backend.log", "logs/paperless.log", "logs/celery.log", "logs/mail.log"):
+        src = data / rel
+        if not src.exists():
+            continue
+        shutil.copyfile(src, out / src.name)
+        lines = src.read_text("utf-8", errors="replace").splitlines()
+        tail = lines[-100:]
+        log(f"--- {rel} 末尾 {len(tail)} 行 ---")
+        for line in tail:
+            print("  " + line, flush=True)
 
 
 def search(client: Client, query: str) -> dict:
@@ -266,7 +299,7 @@ def main() -> int:
         t1 = time.time()
         task = upload(client, pdf)
         log(f"已上传，任务 {task}")
-        wait_task(client, task)
+        wait_task(client, task, label="scan-01-marker")
         timings["ocr_marker"] = round(time.time() - t1, 1)
         log(f"OCR 任务完成，用时 {timings['ocr_marker']} 秒")
 
@@ -325,7 +358,7 @@ def main() -> int:
         log(f"规则已创建：正文含 {RULE_WORD} → 标签 归档-自动")
         t2 = time.time()
         task = upload(client, ROOT / "test-data" / "scan-02-match.pdf")
-        wait_task(client, task)
+        wait_task(client, task, label="scan-02-match")
         timings["ocr_match"] = round(time.time() - t2, 1)
         _, hit = search(client, "QUIBBERT-4820")
         if hit.get("count", 0) < 1:
@@ -338,7 +371,7 @@ def main() -> int:
 
         # 8) 不匹配文件不应被误贴
         task = upload(client, ROOT / "test-data" / "scan-03-nomatch.pdf")
-        wait_task(client, task)
+        wait_task(client, task, label="scan-03-nomatch")
         _, miss = search(client, NOMATCH_WORD)
         if miss.get("count", 0) < 1:
             raise SystemExit("第三份文件未被索引")
@@ -351,7 +384,9 @@ def main() -> int:
         # 8.5) 可调用动作（actions）：资源发现 → 搜索 → 建规则 → 导入 → 改元数据
         inbox = data / "inbox"
         inbox.mkdir(exist_ok=True)
-        shutil.copyfile(ROOT / "test-data" / "scan-01-marker.pdf", inbox / "resource-001.pdf")
+        # 追加注释以改变校验和：Paperless 会拒绝重复文档，动作导入需要一份“新”文件
+        base_pdf = (ROOT / "test-data" / "scan-01-marker.pdf").read_bytes()
+        (inbox / "resource-001.pdf").write_bytes(base_pdf + b"\n% action import variant\n")
 
         def action(name: str, payload: dict):
             status, _, raw = client.request(
@@ -375,7 +410,7 @@ def main() -> int:
         status, imported = action("import_scanned_document", {"resource_id": "resource-001.pdf"})
         if status not in (200, 201) or not imported.get("accepted"):
             raise SystemExit(f"动作 import_scanned_document 失败：{status} {imported}")
-        wait_task(client, imported["task_id"])
+        wait_task(client, imported["task_id"], label="action-import")
         status, patched = action("set_document_metadata", {"document_id": doc_id, "tags": [tag["id"], rule_tag["id"]]})
         if status != 200:
             raise SystemExit(f"动作 set_document_metadata 失败：{status} {patched}")
@@ -425,6 +460,7 @@ def main() -> int:
         except Exception:
             backend.kill()
         backend_log.close()
+        dump_logs(data)
         if not args.keep:
             shutil.rmtree(data, ignore_errors=True)
             shutil.rmtree(sockdir, ignore_errors=True)

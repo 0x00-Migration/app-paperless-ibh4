@@ -4,3 +4,4 @@ node_modules/
 public/runtime/
 build/
 *.log
+.e2e-logs/
