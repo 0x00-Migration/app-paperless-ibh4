@@ -232,13 +232,16 @@ def main() -> int:
 
         # 1) 首次启动创建管理员
         password = "e2e-" + uuid.uuid4().hex[:12]
-        status, headers, _ = form(
+        status, headers, _body = form(
             client,
             "/__paperless/setup",
             {"username": "admin", "password": password, "password2": password, "email": "admin@example.com"},
         )
         if status not in (302, 303):
-            raise SystemExit(f"创建管理员失败：HTTP {status}")
+            import re as _re
+            text = _body.decode("utf-8", "replace")
+            m = _re.search(r"color:#c62828\">(.*?)</p>", text, _re.S)
+            raise SystemExit(f"创建管理员失败：HTTP {status}：{m.group(1) if m else text[:400]}")
         log("管理员已创建")
 
         # 2) 登录（独立于创建流程，验证真实登录）

@@ -425,6 +425,10 @@ async function boot() {
     await ensureRuntime()
     installShims()
 
+    // 自检：确认 tesseract 能在重定位后的数据目录里找到语言包
+    const tessProbe = await capture(wrap(join(RT, "usr/bin/tesseract"), ["--list-langs"]), 20000)
+    log(`tesseract --list-langs: ${tessProbe.trim().replace(/\n/g, " | ")}`)
+
     // 1) Redis（私有 Unix socket）
     state.phase = "services"
     state.message = "启动 Redis"
@@ -643,7 +647,7 @@ async function createAdmin(form: FormData): Promise<string> {
   if (password !== password2) return "两次输入的密码不一致"
   const env = baseEnv()
   const res = await new Promise<{ code: number; output: string }>((resolve) => {
-    const cmd = wrap(pythonBin(), ["manage.py", "manage_superuser"])
+    const cmd = wrap(pythonBin(), ["manage.py", "manage_superuser", "--skip-checks"])
     const child = spawn(cmd[0], cmd.slice(1), {
       cwd: DJANGO_CWD,
       env: {
