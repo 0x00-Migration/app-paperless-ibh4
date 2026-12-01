@@ -171,6 +171,19 @@ def wait_search(client: Client, query: str, timeout: float = 120) -> dict:
     raise SystemExit(f"搜索 {query} 超时，最后 count={last}")
 
 
+def wait_doc_in_search(client: Client, query: str, doc_id: int, timeout: float = 120) -> dict:
+    """等到目标文档出现在搜索结果里（查询可能同时命中其他文档）。"""
+    started = time.time()
+    last_ids: list[int] = []
+    while time.time() - started < timeout:
+        got = search(client, query)
+        last_ids = [d["id"] for d in got.get("results", [])]
+        if doc_id in last_ids:
+            return got
+        time.sleep(2)
+    raise SystemExit(f"搜索 {query} 未返回文档 {doc_id}，最后结果 {last_ids}")
+
+
 def wait_task(client: Client, task_id: str, timeout: float = 900, label: str = "") -> dict:
     """轮询 /api/tasks/?task_id= 直到终态。
 
@@ -529,9 +542,7 @@ def main() -> int:
             raise SystemExit(f"规则未自动打标签：{matched_doc['tags']}")
         if RULE_WORD.lower() not in (matched_doc.get("content") or "").lower():
             raise SystemExit("OCR 正文中没有规则词，无法解释命中")
-        by_rule = wait_search(client, RULE_WORD)
-        if matched_id not in [d["id"] for d in by_rule["results"]]:
-            raise SystemExit("规则词搜索没有返回第二份文档")
+        wait_doc_in_search(client, RULE_WORD, matched_id)
         log("规则命中，自动贴上 归档-自动，且可被正文搜索 ✓")
 
         # 8) 不匹配文件不应被误贴
