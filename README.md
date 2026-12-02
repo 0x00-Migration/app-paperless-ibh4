@@ -322,7 +322,9 @@ MANAGER_API_PASS
 ```
 
 CI：
-- 本轮构建与检查（`6ccd151`）：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46814136728
+- 本轮总管工作台 / actions 声明（`96a8e3c`）构建与检查：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46866885236
+- 同一提交 linux/amd64 端到端：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46866885171
+- 上一轮构建与检查（`6ccd151`）：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46814136728
 - 本轮 linux/amd64 端到端（`6ccd151`）：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46814136591
 - 上一轮（`50ee706`，中文 OCR / 规则预演）：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46799781006 、
   https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46799780720
