@@ -867,6 +867,242 @@ print("PREVIEW_JSON " + json.dumps({
 }, ensure_ascii=False))
 `
 
+// 总管工作台/actions 的统一 Python 入口：直接走 Django ORM 与上游任务，
+// 不依赖浏览器会话，也不把管理员密码写进代码。
+const MANAGER_PY = String.raw`
+import hashlib, json, os, re, shutil, tempfile, time
+from pathlib import Path
+from django.conf import settings
+from django.db.models import Count, Q
+from documents.data_models import ConsumableDocument, DocumentMetadataOverrides, DocumentSource
+from documents.matching import matches
+from documents.models import Correspondent, Document, DocumentType, PaperlessTask, Tag
+from documents.tasks import consume_file
+
+op = os.environ.get("MANAGER_OP", "")
+args = json.loads(os.environ.get("MANAGER_ARGS") or "{}")
+
+def emit(obj):
+    print("MANAGER_JSON " + json.dumps(obj, ensure_ascii=False, default=str))
+
+def get_or_create(model, name):
+    name = (name or "").strip()
+    if not name:
+        return None
+    obj = model.objects.filter(name__iexact=name).first()
+    return obj if obj else model.objects.create(name=name)
+
+def tags_for(names):
+    out = []
+    for name in names or []:
+        tag = get_or_create(Tag, name)
+        if tag:
+            out.append(tag)
+    return out
+
+def brief(doc, content_chars=240):
+    content = doc.get_effective_content() or ""
+    return {
+        "id": doc.id,
+        "title": doc.title,
+        "created": doc.created.isoformat() if doc.created else None,
+        "tags": [t.name for t in doc.tags.all()],
+        "correspondent": doc.correspondent.name if doc.correspondent else None,
+        "documentType": doc.document_type.name if doc.document_type else None,
+        "snippet": re.sub(r"\s+", " ", content)[:content_chars],
+    }
+
+if op == "import":
+    src = Path(os.path.expanduser(str(args.get("path") or ""))).resolve()
+    if not src.is_file():
+        emit({"error": "找不到文件：%s" % src})
+    else:
+        settings.SCRATCH_DIR.mkdir(parents=True, exist_ok=True)
+        tmpdir = Path(tempfile.mkdtemp(dir=settings.SCRATCH_DIR))
+        dst = tmpdir / src.name
+        shutil.copy2(src, dst)
+        tag_list = tags_for(args.get("tags"))
+        corr = get_or_create(Correspondent, args.get("correspondent"))
+        dtype = get_or_create(DocumentType, args.get("documentType"))
+        overrides = DocumentMetadataOverrides(
+            title=(args.get("title") or None),
+            tag_ids=[t.id for t in tag_list] or None,
+            correspondent_id=corr.id if corr else None,
+            document_type_id=dtype.id if dtype else None,
+        )
+        input_doc = ConsumableDocument(source=DocumentSource.ApiUpload, original_file=dst)
+        task = consume_file.apply_async(
+            kwargs={"input_doc": input_doc, "overrides": overrides},
+            headers={"trigger_source": PaperlessTask.TriggerSource.API_UPLOAD},
+        )
+        task_id = task.id
+        status = "pending"
+        document_id = None
+        wait = args.get("wait", True)
+        deadline = time.time() + float(args.get("timeoutSeconds") or 180)
+        while wait:
+            row = PaperlessTask.objects.filter(task_id=task_id).first()
+            if row:
+                status = row.status
+                if row.result_data:
+                    document_id = row.result_data.get("document_id") or row.result_data.get("duplicate_of")
+                if status in ("success", "failure", "revoked"):
+                    break
+            if time.time() > deadline:
+                status = "timeout"
+                break
+            time.sleep(0.7)
+        doc = Document.objects.filter(id=document_id).first() if document_id else None
+        emit({"taskId": task_id, "status": status, "document": brief(doc, 400) if doc else None})
+elif op == "task":
+    row = PaperlessTask.objects.filter(task_id=str(args.get("taskId") or "")).first()
+    if not row:
+        emit({"error": "找不到任务"})
+    else:
+        emit({"taskId": row.task_id, "status": row.status, "result": row.result_data})
+elif op == "preflight":
+    p = Path(os.path.expanduser(str(args.get("path") or ""))).resolve()
+    if not p.is_file():
+        emit({"error": "找不到文件：%s" % p})
+    else:
+        info = {
+            "path": str(p),
+            "size": p.stat().st_size,
+            "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+            "pages": None,
+            "encrypted": False,
+            "textChars": 0,
+            "hasTextLayer": False,
+            "duplicate": None,
+            "pdfError": None,
+            "textError": None,
+        }
+        dup = Document.objects.filter(checksum=info["sha256"]).first()
+        if dup:
+            info["duplicate"] = brief(dup)
+        try:
+            import pikepdf
+            with pikepdf.open(str(p)) as pdf:
+                info["pages"] = len(pdf.pages)
+        except Exception as e:
+            info["pdfError"] = str(e)[:200]
+            if "password" in str(e).lower() or "encrypted" in str(e).lower():
+                info["encrypted"] = True
+        try:
+            import pypdfium2 as pdfium
+            pdf = pdfium.PdfDocument(str(p))
+            total = 0
+            for i in range(min(len(pdf), 5)):
+                page = pdf[i]
+                total += len((page.get_textpage().get_text_range() or "").strip())
+            pdf.close()
+            info["textChars"] = total
+            info["hasTextLayer"] = total >= 20
+        except Exception as e:
+            info["textError"] = str(e)[:200]
+        emit(info)
+elif op == "search":
+    query = str(args.get("query") or "").strip()
+    limit = min(50, max(1, int(args.get("limit") or 10)))
+    qs = Document.objects.filter(deleted_at__isnull=True)
+    if query:
+        qs = qs.filter(Q(title__icontains=query) | Q(content__icontains=query) | Q(original_filename__icontains=query))
+    docs = list(qs.order_by("-created")[:limit])
+    emit({"query": query, "count": qs.count(), "documents": [brief(d) for d in docs]})
+elif op == "document":
+    doc = Document.objects.filter(id=int(args.get("id") or 0)).first()
+    emit({"document": brief(doc, 2000) if doc else None})
+elif op == "metadata":
+    doc = Document.objects.filter(id=int(args.get("id") or 0)).first()
+    if not doc:
+        emit({"error": "找不到文档"})
+    else:
+        if "tags" in args:
+            doc.tags.set(tags_for(args.get("tags")))
+        if "correspondent" in args:
+            doc.correspondent = get_or_create(Correspondent, args.get("correspondent"))
+        if "documentType" in args:
+            doc.document_type = get_or_create(DocumentType, args.get("documentType"))
+        doc.save()
+        emit({"document": brief(doc)})
+elif op == "rule_create":
+    name = str(args.get("tagName") or "").strip()
+    if not name:
+        emit({"error": "tagName 必填"})
+    else:
+        tag = get_or_create(Tag, name)
+        tag.matching_algorithm = int(args.get("algorithm") or 1)
+        tag.match = str(args.get("match") or "")
+        tag.is_insensitive = bool(args.get("isInsensitive", True))
+        tag.save()
+        emit({"tag": {"id": tag.id, "name": tag.name, "matching_algorithm": tag.matching_algorithm, "match": tag.match}})
+elif op == "rule_apply":
+    algo = int(args.get("algorithm") or 1)
+    pattern = str(args.get("match") or "")
+    rule = Tag(name=str(args.get("tagName") or "规则"), matching_algorithm=algo, match=pattern, is_insensitive=bool(args.get("isInsensitive", True)))
+    dry = bool(args.get("dryRun", True))
+    limit = min(2000, max(1, int(args.get("limit") or 2000)))
+    hit_ids = []
+    evaluated = 0
+    for doc in Document.objects.filter(deleted_at__isnull=True).order_by("-created")[:limit]:
+        evaluated += 1
+        if not matches(rule, doc):
+            continue
+        hit_ids.append(doc.id)
+        if not dry:
+            doc.tags.add(get_or_create(Tag, rule.name))
+            if args.get("correspondent"):
+                doc.correspondent = get_or_create(Correspondent, args.get("correspondent"))
+            if args.get("documentType"):
+                doc.document_type = get_or_create(DocumentType, args.get("documentType"))
+            doc.save()
+    emit({"dryRun": dry, "evaluated": evaluated, "hit_count": len(hit_ids), "document_ids": hit_ids[:200]})
+elif op == "preset_apply":
+    ids = [int(x) for x in (args.get("documentIds") or [])]
+    docs = list(Document.objects.filter(id__in=ids))
+    tags = tags_for(args.get("tags")) if "tags" in args else None
+    corr = get_or_create(Correspondent, args.get("correspondent")) if "correspondent" in args else None
+    dtype = get_or_create(DocumentType, args.get("documentType")) if "documentType" in args else None
+    for doc in docs:
+        if tags is not None:
+            for tag in tags:
+                doc.tags.add(tag)
+        if "correspondent" in args:
+            doc.correspondent = corr
+        if "documentType" in args:
+            doc.document_type = dtype
+        doc.save()
+    emit({"applied": len(docs), "documents": [brief(d) for d in docs]})
+elif op == "health":
+    def rows(model):
+        return list(model.objects.annotate(document_count=Count("documents")).values("id", "name", "document_count").order_by("-document_count"))
+    def norm(name):
+        return re.sub(r"[\s_\-]+", "", name.lower())
+    out = {"tags": rows(Tag), "correspondents": rows(Correspondent), "documentTypes": rows(DocumentType), "duplicateGroups": []}
+    for label, model in (("tags", Tag), ("correspondents", Correspondent), ("documentTypes", DocumentType)):
+        groups = {}
+        for item in model.objects.values("id", "name"):
+            groups.setdefault(norm(item["name"]), []).append(item["name"])
+        for names in groups.values():
+            if len(names) > 1:
+                out["duplicateGroups"].append({"kind": label, "names": names})
+    emit(out)
+else:
+    emit({"error": "未知操作 %s" % op})
+`
+
+async function runManager(op: string, args: Record<string, unknown>, timeoutMs = 240000): Promise<any> {
+  const res = await runOnce("manager", ["manage.py", "shell", "-c", MANAGER_PY], timeoutMs, {
+    MANAGER_OP: op,
+    MANAGER_ARGS: JSON.stringify(args ?? {}),
+  })
+  const line = res.output.split("\n").reverse().find((l) => l.startsWith("MANAGER_JSON "))
+  if (res.code !== 0 || !line) {
+    throw new Error(`管理器操作 ${op} 失败：${res.output.slice(-800)}`)
+  }
+  return JSON.parse(line.slice("MANAGER_JSON ".length))
+}
+
 const ACTION_SCHEMA = {
   actions: [
     {
@@ -1049,40 +1285,203 @@ async function handleAction(req: Request, url: URL): Promise<Response> {
   }
 
   if (name === "preview_tag_rule") {
-    const match = String(payload.match || "").trim()
-    if (!match) return Response.json({ error: "match 必填" }, { status: 400 })
-    const algorithm = String(payload.algorithm || "any")
-    const algo = MATCHING_ALGORITHMS[algorithm]
-    if (algo === undefined || algo === 0 || algo === 6) {
-      return Response.json({ error: "预演支持 any/all/exact/regex/fuzzy" }, { status: 400 })
-    }
-    const limit = Math.min(200, Math.max(1, Number(payload.limit || 50)))
-    const res = await runOnce(
-      "preview",
-      ["manage.py", "shell", "-c", PREVIEW_PY],
-      180000,
-      {
-        PREVIEW_MATCH: match,
-        PREVIEW_ALGO: String(algo),
-        PREVIEW_INSENSITIVE: payload.is_insensitive === false ? "0" : "1",
-        PREVIEW_LIMIT: String(limit),
-        PREVIEW_NAME: String(payload.name || "预览规则"),
-      },
-    )
-    const line = res.output.split("\n").reverse().find((l) => l.startsWith("PREVIEW_JSON "))
-    if (res.code !== 0 || !line) {
-      return Response.json({ error: "规则预演失败", detail: res.output.slice(-1200) }, { status: 500 })
-    }
-    let result: any
-    try {
-      result = JSON.parse(line.slice("PREVIEW_JSON ".length))
-    } catch {
-      return Response.json({ error: "规则预演输出无法解析" }, { status: 500 })
-    }
-    return Response.json({ ...result, match, algorithm, is_insensitive: payload.is_insensitive !== false, mutated: false })
+    return await previewTagRule(payload)
   }
 
   return Response.json({ error: `未知动作 ${name}` }, { status: 404 })
+}
+
+async function previewTagRule(payload: any): Promise<Response> {
+  const match = String(payload.match || "").trim()
+  if (!match) return Response.json({ error: "match 必填" }, { status: 400 })
+  const algorithm = String(payload.algorithm || "any")
+  const algo = MATCHING_ALGORITHMS[algorithm]
+  if (algo === undefined || algo === 0 || algo === 6) {
+    return Response.json({ error: "预演支持 any/all/exact/regex/fuzzy" }, { status: 400 })
+  }
+  const limit = Math.min(200, Math.max(1, Number(payload.limit || 50)))
+  const res = await runOnce(
+    "preview",
+    ["manage.py", "shell", "-c", PREVIEW_PY],
+    180000,
+    {
+      PREVIEW_MATCH: match,
+      PREVIEW_ALGO: String(algo),
+      PREVIEW_INSENSITIVE: payload.is_insensitive === false ? "0" : "1",
+      PREVIEW_LIMIT: String(limit),
+      PREVIEW_NAME: String(payload.name || "预览规则"),
+    },
+  )
+  const line = res.output.split("\n").reverse().find((l) => l.startsWith("PREVIEW_JSON "))
+  if (res.code !== 0 || !line) {
+    return Response.json({ error: "规则预演失败", detail: res.output.slice(-1200) }, { status: 500 })
+  }
+  let result: any
+  try {
+    result = JSON.parse(line.slice("PREVIEW_JSON ".length))
+  } catch {
+    return Response.json({ error: "规则预演输出无法解析" }, { status: 500 })
+  }
+  return Response.json({ ...result, match, algorithm, is_insensitive: payload.is_insensitive !== false, mutated: false })
+}
+
+// ---------- 总管工作台（无会话依赖，供页面与 acde:actions 调用） ----------
+
+function presetsFile(): string {
+  return join(DATA, "presets.json")
+}
+
+function readPresets(): any[] {
+  try {
+    const data = JSON.parse(readFileSync(presetsFile(), "utf8"))
+    return Array.isArray(data) ? data : []
+  } catch {
+    return []
+  }
+}
+
+function writePresets(list: any[]): void {
+  writeFileSync(presetsFile(), JSON.stringify(list, null, 2))
+}
+
+async function handleManager(req: Request, url: URL): Promise<Response> {
+  const path = url.pathname
+  try {
+    if (path === "/__paperless/manager/presets") {
+      if (req.method === "GET") return Response.json({ presets: readPresets() })
+      if (req.method === "POST") {
+        const body = await req.json()
+        const name = String(body.name || "").trim()
+        if (!name) return Response.json({ error: "预设名称必填" }, { status: 400 })
+        const preset = {
+          name,
+          tags: Array.isArray(body.tags) ? body.tags.map(String) : [],
+          correspondent: body.correspondent ? String(body.correspondent) : "",
+          documentType: body.documentType ? String(body.documentType) : "",
+        }
+        const list = readPresets().filter((p) => p.name !== name)
+        list.push(preset)
+        writePresets(list)
+        return Response.json({ presets: list })
+      }
+      if (req.method === "DELETE") {
+        const name = url.searchParams.get("name") || ""
+        const list = readPresets().filter((p) => p.name !== name)
+        writePresets(list)
+        return Response.json({ presets: list })
+      }
+      return Response.json({ error: "不支持的方法" }, { status: 405 })
+    }
+
+    if (path === "/__paperless/manager/presets/apply" && req.method === "POST") {
+      const body = await req.json()
+      const name = String(body.name || "")
+      const preset = readPresets().find((p) => p.name === name)
+      if (!preset) return Response.json({ error: `没有预设 ${name}` }, { status: 404 })
+      const ids = Array.isArray(body.documentIds) ? body.documentIds.map(Number).filter((n: number) => n > 0) : []
+      if (!ids.length) return Response.json({ error: "documentIds 必填" }, { status: 400 })
+      return Response.json(
+        await runManager("preset_apply", {
+          documentIds: ids,
+          tags: preset.tags,
+          correspondent: preset.correspondent,
+          documentType: preset.documentType,
+        }),
+      )
+    }
+
+    if (req.method === "GET") {
+      if (path === "/__paperless/manager/document") {
+        const id = Number(url.searchParams.get("id") || 0)
+        if (!id) return Response.json({ error: "id 必填" }, { status: 400 })
+        return Response.json(await runManager("document", { id }))
+      }
+      if (path === "/__paperless/manager/health") {
+        return Response.json(await runManager("health", {}))
+      }
+      return Response.json({ error: "未知接口" }, { status: 404 })
+    }
+
+    if (req.method !== "POST") return Response.json({ error: "不支持的方法" }, { status: 405 })
+    let body: any = {}
+    try {
+      body = await req.json()
+    } catch {
+      return Response.json({ error: "请求体必须是 JSON" }, { status: 400 })
+    }
+
+    if (path === "/__paperless/manager/import") {
+      const filePath = String(body.path || "").trim()
+      if (!filePath) return Response.json({ error: "path 必填" }, { status: 400 })
+      return Response.json(
+        await runManager("import", {
+          path: filePath,
+          title: body.title || "",
+          tags: Array.isArray(body.tags) ? body.tags : [],
+          correspondent: body.correspondent || "",
+          documentType: body.documentType || "",
+          wait: body.wait !== false,
+        }),
+      )
+    }
+    if (path === "/__paperless/manager/preflight") {
+      const filePath = String(body.path || "").trim()
+      if (!filePath) return Response.json({ error: "path 必填" }, { status: 400 })
+      return Response.json(await runManager("preflight", { path: filePath }))
+    }
+    if (path === "/__paperless/manager/search") {
+      return Response.json(await runManager("search", { query: String(body.query || ""), limit: Number(body.limit || 10) }))
+    }
+    if (path === "/__paperless/manager/metadata") {
+      const id = Number(body.documentId || 0)
+      if (!id) return Response.json({ error: "documentId 必填" }, { status: 400 })
+      return Response.json(
+        await runManager("metadata", {
+          id,
+          ...(Array.isArray(body.tags) ? { tags: body.tags } : {}),
+          ...(body.correspondent !== undefined ? { correspondent: String(body.correspondent) } : {}),
+          ...(body.documentType !== undefined ? { documentType: String(body.documentType) } : {}),
+        }),
+      )
+    }
+    if (path === "/__paperless/manager/rule/create") {
+      return Response.json(
+        await runManager("rule_create", {
+          tagName: String(body.tagName || ""),
+          match: String(body.match || ""),
+          algorithm: Number(body.algorithm || 1),
+          isInsensitive: body.isInsensitive !== false,
+        }),
+      )
+    }
+    if (path === "/__paperless/manager/rule/preview") {
+      return await previewTagRule({
+        match: body.match,
+        algorithm: body.algorithm === 1 ? "any" : body.algorithm === 2 ? "all" : body.algorithm === 3 ? "exact" : body.algorithm === 4 ? "regex" : "fuzzy",
+        is_insensitive: body.isInsensitive !== false,
+        limit: body.limit,
+      })
+    }
+    if (path === "/__paperless/manager/rule/apply") {
+      return Response.json(
+        await runManager("rule_apply", {
+          tagName: String(body.tagName || "规则"),
+          match: String(body.match || ""),
+          algorithm: Number(body.algorithm || 1),
+          isInsensitive: body.isInsensitive !== false,
+          correspondent: body.correspondent || "",
+          documentType: body.documentType || "",
+          dryRun: body.dryRun !== false,
+        }),
+      )
+    }
+    if (path === "/__paperless/manager/task") {
+      return Response.json(await runManager("task", { taskId: String(body.taskId || "") }))
+    }
+    return Response.json({ error: "未知接口" }, { status: 404 })
+  } catch (err) {
+    return Response.json({ error: String(err) }, { status: 500 })
+  }
 }
 
 // ---------- 请求入口 ----------
@@ -1104,6 +1503,11 @@ async function handle(req: Request, server?: any): Promise<Response | undefined>
       ),
       logs: logs.slice(-60),
     })
+  }
+
+  // 总管工作台与 acde:actions 的后端：直接走 Django ORM，不依赖页面会话。
+  if (url.pathname.startsWith("/__paperless/manager/")) {
+    return await handleManager(req, url)
   }
 
   // 引导页在文档内渲染 Paperless 首页：Dopame OS 的窗口不支持 iframe，

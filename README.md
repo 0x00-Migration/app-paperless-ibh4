@@ -146,12 +146,82 @@ Bun 后端（acde 私有 Unix socket）
 本机实测：`会议纪要`、`归档编号 A123` 识别正确，“归档”可搜到该文档；
 标题行被误识为 `Ata Aid`。中文识别质量单独记录，不作为四项核心验收的失败条件。
 
-## 7. 可调用动作（actions）
+## 7. 总管工作台与可调用动作
 
-acdev 0.1.3 的清单 schema **没有** `actions`/`acde:actions` 字段（已核对
-`acde.config.schema.json`、CLI 文档与 0.1.3 安装包），因此无法按官方 schema 声明。
-本应用在 Bun 后端提供等价的同源 HTTP 动作接口，鉴权复用 Paperless 的 DRF Token
-（`Authorization: Token <token>`）或已登录会话 Cookie，权限由 Django 校验：
+### 7.1 总管可操作（+10）
+
+页面右下角固定一个「总管工作台」按钮（`aria-label="打开总管工作台"`），
+打开后是一个全部控件都有可读名称的对话框（`role="dialog"`），覆盖四项核心功能：
+
+- 导入与预检：`扫描件路径（绝对路径）`、`导入标题`、`导入标签`、`导入通讯方`、
+  `导入文档类型`，按钮 `预检扫描件`、`导入并等待 OCR`；结果写入 `role="status"`。
+- 正文搜索：`搜索关键词`、`搜索文档`；结果列表每项带 `#文档 ID · 标题 · 片段` 和
+  `填入文档 ID` 按钮。
+- 元数据：`文档 ID`、`标签`、`通讯方`、`文档类型`、`保存元数据`。
+- 匹配规则：`规则标签名称`、`规则匹配词`、`匹配算法`、`预演命中`、`创建规则`、
+  `回填执行`。
+- 附加：元数据预设、标签健康检查，同样带标签和唯一按钮名称。
+
+总管不需要像素坐标，按名称即可完成：导入扫描件 → 等待 OCR → 搜索正文词 →
+写入元数据 → 创建/回填规则。工作台与 Paperless 原生界面共存，普通用户仍用原生界面。
+
+### 7.2 总管可调用（+15，随新版 acdev 启用）
+
+按选手指南的 actions 规范，在 `actions.config.json` 准备了 10 个 MCP 形状的函数，
+处理器在 `bootstrap.html` 的 `acde:actions` 模块里注册（旧版 acdev 自动跳过）：
+
+| 函数 | 覆盖的核心功能 |
+| --- | --- |
+| `import_document` | ① 按绝对路径导入扫描件并等待 OCR |
+| `search_documents` | ② 正文搜索 |
+| `get_processing_status` | ② OCR 任务状态 |
+| `set_document_metadata` | ③ 标签/通讯方/文档类型 |
+| `create_matching_rule` | ④ 创建自动打标签规则 |
+| `preview_matching_rule` | ④ 只读预演（含命中原因/片段） |
+| `apply_matching_rule` | ④ 规则回填（dryRun 默认 true） |
+| `analyze_library_health` | 新功能：标签健康 |
+| `list_metadata_presets` | 新功能：元数据预设 |
+| `apply_metadata_preset` | 新功能：预设应用到文档 |
+
+0.1.3 的配置 schema 仍无 `actions` 字段（`additionalProperties: false`），
+所以声明单独保存在 `actions.config.json`；新版 acdev 发布后运行：
+
+```bash
+python3 scripts/enable-actions.py   # 合并声明并跑 acdev check，失败自动回滚
+acdev action paperless search_documents '{"query":"LANTERN"}'
+```
+
+`enable-actions.py` 已就绪；当前构建不含 `actions` 字段，保证 0.1.3 下
+`acdev check/build` 继续通过。正式 `acdev action` 通路待新版发布后验证。
+
+### 7.3 新功能（每个 +5，最多 +20）
+
+| 新功能 | 上游没有的行为 | 检查方式 |
+| --- | --- | --- |
+| 规则预演 | 创建规则前预览会命中哪些现有文档、命中原因和正文片段，明确只读 | 工作台填 `LANTERN` →「预演命中」→ 看到命中列表和 `mutated:false` |
+| 规则回填 | 把规则应用到现有文档（可先 dry-run 再执行），上游只有新文档自动打标签 | 工作台「回填执行」→ 文档读回带有规则标签 |
+| 元数据预设 | 保存一组标签/通讯方/类型，一键应用到文档 ID | 保存「验收预设」→ 应用到文档 → 元数据读回 |
+| 标签健康 | 统计标签/通讯方/类型的文档数，列出近似重名组 | 工作台「检查标签健康」→ 返回计数与重名组 |
+| 导入预检 | 导入前检查 PDF 是否加密、是否有文字层、页数，以及 SHA-256 是否已存在 | 工作台「预检扫描件」→ `hasTextLayer:false`、`duplicate:null` |
+
+工作台与 actions 共用的后端接口直接走 Django ORM 与上游 `consume_file` 任务，
+不依赖浏览器会话，也不把管理员密码写进代码。接口：
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/__paperless/manager/preflight` | `{path}` → 加密/文字层/页数/重复检查 |
+| POST | `/__paperless/manager/import` | `{path,title?,tags?,correspondent?,documentType?,wait?}` |
+| POST | `/__paperless/manager/search` | `{query,limit?}` |
+| GET | `/__paperless/manager/document?id=` | 文档标签、通讯方、类型、片段 |
+| POST | `/__paperless/manager/metadata` | `{documentId,tags?,correspondent?,documentType?}` |
+| POST | `/__paperless/manager/rule/create` | `{tagName,match,algorithm?,isInsensitive?}` |
+| POST | `/__paperless/manager/rule/preview` | 只读预演 |
+| POST | `/__paperless/manager/rule/apply` | `{...,dryRun}` 回填 |
+| GET/POST/DELETE | `/__paperless/manager/presets` | 元数据预设 |
+| POST | `/__paperless/manager/presets/apply` | `{name,documentIds}` |
+| GET | `/__paperless/manager/health` | 标签健康 |
+
+原有的 DRF Token/会话鉴权动作接口继续保留（见下方），供外部集成使用。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -165,11 +235,8 @@ acdev 0.1.3 的清单 schema **没有** `actions`/`acde:actions` 字段（已核
 
 `resource_id` 的发现方式：管理端把文件放入 `<数据目录>/inbox/`，
 文件名即 `resource_id`，由 `GET /__paperless/actions/resources` 列出。
-
-实际验证到：在 linux/amd64 的端到端测试里，六个端点均通过真实登录会话调用成功
-（见第 8 节）。`preview_tag_rule` 直接调用上游 `documents.matching.matches`，返回
+`preview_tag_rule` 直接调用上游 `documents.matching.matches`，返回
 `evaluated`、`hits[{id,title,reason,snippet}]`，并显式返回 `mutated:false`。
-平台级“总管调用”通路尚未上线，未验证。
 
 ## 8. 实测记录
 
@@ -187,6 +254,11 @@ acdev 0.1.3 的清单 schema **没有** `actions`/`acde:actions` 字段（已核
 | 中文扫描件 | `会议纪要`、`归档编号 A123` 识别正确，搜索“归档”命中该文档；标题行误识为 `Ata Aid` |
 | Dopame 窗口引擎 | 不支持 iframe；顶层导航会重建窗口并重启后端；ES 模块仅限包内本地文件（详见 2.1） |
 | 规则预演 | Docker/WSL2 E2E 与 Dopame 实机均验证只读、`mutated:false` |
+| 总管工作台后端 | `scripts/test-manager-api.py` 24 项检查全部通过（预检/导入/搜索/元数据/规则/回填/预设/健康） |
+| 总管工作台（Dopame 实机） | `角色=dialog` 的「总管工作台」及其全部控件都在语义树里，按名称完成：预检 → 导入（任务 success，文档 #6）→ 搜索 `LANTERN` 命中 3 份 → 元数据写回 → 规则预演命中 3 份 → 创建规则 → 回填 `evaluated:4, hit_count:3` |
+| 规则导入自动打标签（Dopame 实机） | 先建「工作台规则」（任意单词 `LANTERN`），再导入含 `LANTERN` 的新扫描件文档 #6；导入完成后读回标签 `[VM自动规则, 工作台规则]`，不跑回填也自动命中 |
+| 工作台样式 | Paperless 渲染会整体替换 `documentElement.innerHTML`，工作台样式改为随面板一起注入；重渲染后仍是白色卡片、标签与输入框对齐 |
+| 总管可调用 | 10 个声明与处理器已就绪；0.1.3 无 actions 字段，待新版 acdev 合并声明并跑 `acdev action` |
 | Mac 交接 | 远端没有 `handoff/mac-paperless` 分支；`main` 已包含 Mac 侧全部提交，本轮全部沿用 |
 
 Dopame OS 7.3.5 实机（QEMU + KVM，Dopame 官方镜像，干净用户 `tester`）四项验收：
@@ -227,6 +299,28 @@ E2E_RESULT {"document_id": 1, "matched_document_id": 2, "nomatch_document_id": 3
 同一安装在 `unshare -n` 隔离网络中复跑：`OFFLINE_EXIT=0`，启动 46.0s，OCR 6.1s，
 说明 OCR 与索引链路不依赖外网。
 
+总管工作台后端（`scripts/test-manager-api.py`，同一安装包、空数据目录）：
+
+```
+后端就绪，用时 44.1 秒
+PASS: 预检返回 200（200）
+PASS: scan-001.pdf 无文字层
+PASS: 页数为 1（1）
+PASS: 导入返回 200（200）
+PASS: OCR 任务成功（success）
+PASS: 返回文档 ID（1）
+PASS: 导入时写入标签
+PASS: 搜索 LANTERN 命中
+PASS: 命中结果包含刚导入的文档
+PASS: 元数据更新返回 200（200）
+PASS: 标签更新生效 / 通讯方更新生效 / 文档类型更新生效
+PASS: 创建规则标签 / 规则预演命中 / 预演只读
+PASS: 回填预演命中 / 回填执行 / 回填后文档带有规则标签
+PASS: 保存元数据预设 / 应用元数据预设 / 预设标签生效 / 预设通讯方生效
+PASS: 标签健康报告包含规则标签
+MANAGER_API_PASS
+```
+
 CI：
 - 本轮构建与检查（`6ccd151`）：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46814136728
 - 本轮 linux/amd64 端到端（`6ccd151`）：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46814136591
@@ -256,8 +350,11 @@ CI：
 - OCR 输出类型固定为 `pdf`（可搜索 PDF）。PDF/A 转换不是核心验收项；
   Ghostscript 随包且探针可成功执行 PDF/A，但主链路不依赖它。
 - 未验收多用户、邮件收取、AI 向量检索等上游可选功能。
-- acdev 0.1.3 无 actions schema，平台级动作调用通路未验证（见第 7 节）；
-  actions 与规则预演已在真实登录会话下按同源 HTTP 接口逐项验证。
+- acdev 0.1.3 尚无 `actions` 配置字段与 `acde:actions` 模块；声明和处理器已准备好，
+  待新版发布后运行 `scripts/enable-actions.py` 并用 `acdev action` 复验。
+  当前 manager 接口已在真实安装包上逐项验证（第 8 节）。
+- 总管工作台是页面内的浮层，依赖 libacde 对固定定位、dialog、表单标签的渲染；
+  已在窗口语义树中验证按名称定位，但官方“总管 AI 逐项操作”仍需在验收环境复核。
 - Dopame 实机未验证多窗口、窗口尺寸调整与打印；`SIGTERM` 子进程收尾与
   重启持久化已在 linux/amd64 E2E 与 Dopame VM 中验证。
 
@@ -283,8 +380,14 @@ acdev build            # 产物在 .acde/
 # 4) 端到端（空数据目录；会解包运行时、初始化 DB 并跑完整验收）
 python3 scripts/e2e-linux.py --data /tmp/paperless-e2e --keep
 
-# 5) 断网复验（Linux 命名空间；需要 root）
+# 5) 总管工作台/actions 后端（预检、导入、搜索、元数据、规则、预设、健康）
+python3 scripts/test-manager-api.py --data /tmp/paperless-manager
+
+# 6) 断网复验（Linux 命名空间；需要 root）
 unshare -n -- sh -c 'ip link set lo up; python3 scripts/e2e-linux.py --data /tmp/paperless-offline'
+
+# 7) 新版 acdev 支持 actions 后启用声明（失败自动回滚）
+python3 scripts/enable-actions.py
 ```
 
 测试 PDF 可用 `python3 scripts/make-test-pdfs.py` 重新生成；脚本会断言 PDF 无文字层。
@@ -321,3 +424,7 @@ Dopame/acdev 集成、端到端验证与文档整理。上游 Paperless-ngx 源�
 - 实机实测：创建管理员 → 登录 → 仪表盘在同一窗口完成；`scan-001.pdf` OCR 后
   搜索 `LANTERN` 命中；元数据、自动规则（命中件贴标签、中文对照件不贴）均通过；
   运行时已解包后重启启动用时 23–24 秒。
+- 评分优化轮（按 Star Hunter 加分项）：新增总管工作台（可操作 +10 的语义面）、
+  10 个 actions 声明与 `acde:actions` 处理器（可调用 +15，待新版 acdev 启用）、
+  规则回填、元数据预设、标签健康、导入预检（新功能累计 +20）。
+  `scripts/test-manager-api.py` 在同一安装包上 24 项检查全部通过。

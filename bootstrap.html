@@ -134,6 +134,7 @@
           if (doc.head) doc.head.insertBefore(base, doc.head.firstChild)
           document.documentElement.innerHTML = doc.documentElement.innerHTML
           runScripts()
+          installWorkbench()
         }
 
         function loadApp() {
@@ -236,6 +237,363 @@
             })
         })
 
+        // ---------- 总管工作台 ----------
+        // 所有控件都有可读名称；工作台与 acde:actions 共用同一组后端接口。
+        function wbApi(path, payload, method) {
+          return fetch('/__paperless/manager/' + path, {
+            method: method || (payload ? 'POST' : 'GET'),
+            headers: payload ? { 'content-type': 'application/json' } : undefined,
+            body: payload ? JSON.stringify(payload) : undefined,
+            cache: 'no-store',
+          }).then(function (r) {
+            return r.json().then(function (data) {
+              if (!r.ok || (data && data.error)) throw new Error((data && data.error) || 'HTTP ' + r.status)
+              return data
+            })
+          })
+        }
+
+        function wbSet(id, text, isError) {
+          var el = document.getElementById(id)
+          if (!el) return
+          el.textContent = text
+          el.className = isError ? 'out error' : 'out'
+        }
+
+        function wbVal(id) {
+          var el = document.getElementById(id)
+          return el ? el.value : ''
+        }
+
+        function wbLines(id, lines) {
+          var el = document.getElementById(id)
+          if (!el) return
+          el.innerHTML = ''
+          lines.forEach(function (line) {
+            var li = document.createElement('li')
+            li.textContent = line
+            el.appendChild(li)
+          })
+        }
+
+        // Paperless 渲染时会整体替换 documentElement.innerHTML，head 里的样式会被清掉；
+        // 工作台样式随面板一起注入，保证每次渲染后仍然生效。
+        var WB_CSS = `
+          #wb-open {
+            position: fixed; right: 20px; bottom: 20px; z-index: 2147483000;
+            margin: 0; padding: 10px 16px;
+            font: 14px/1.2 system-ui, -apple-system, "Segoe UI", "Noto Sans SC", sans-serif;
+            color: #fff; background: #2f6f4f; border: 1px solid rgba(255, 255, 255, 0.25);
+            border-radius: 999px; box-shadow: 0 8px 24px rgba(20, 40, 30, 0.3); cursor: pointer;
+          }
+          #wb {
+            position: fixed; right: 20px; bottom: 70px; z-index: 2147483000;
+            width: min(440px, calc(100vw - 32px)); max-height: calc(100vh - 110px);
+            overflow: auto; padding: 16px 18px 20px;
+            font: 13px/1.5 system-ui, -apple-system, "Segoe UI", "Noto Sans SC", sans-serif;
+            color: #1f1d26; background: #fff; border: 1px solid rgba(31, 29, 38, 0.12);
+            border-radius: 14px; box-shadow: 0 20px 60px rgba(20, 20, 30, 0.25);
+          }
+          #wb[hidden] { display: none }
+          #wb h2 { margin: 0 0 10px; font-size: 16px }
+          #wb h3 {
+            margin: 16px 0 6px; padding-top: 12px; font-size: 13px;
+            border-top: 1px solid rgba(31, 29, 38, 0.08);
+          }
+          #wb label { display: block; margin: 6px 0 2px; color: #55506a; font-size: 12px }
+          #wb input, #wb select {
+            width: 100%; padding: 6px 8px; font: inherit; color: inherit;
+            background: #faf9fd; border: 1px solid rgba(31, 29, 38, 0.18); border-radius: 8px;
+          }
+          #wb button { margin: 8px 6px 0 0; padding: 7px 12px; font: 12px/1.2 inherit; border-radius: 8px }
+          #wb .row { display: flex; gap: 8px; flex-wrap: wrap }
+          #wb .row > div { flex: 1 1 120px }
+          #wb .out { margin: 8px 0 0; max-height: 160px; font-size: 12px }
+          #wb .hits { margin: 6px 0 0; padding-left: 18px; max-height: 180px; overflow: auto }
+          #wb .hits li { margin: 4px 0 }
+          #wb .hits button { margin: 2px 0 0; padding: 3px 8px; font-size: 11px }
+          #wb .muted { color: #7a7488; font-size: 12px }
+          @media (prefers-color-scheme: dark) {
+            #wb { color: #ece9f5; background: #282530; border-color: rgba(236, 233, 245, 0.15) }
+            #wb label, #wb .muted { color: #b6b0c6 }
+            #wb input, #wb select { color: #ece9f5; background: #211e28; border-color: rgba(236, 233, 245, 0.2) }
+            #wb h3 { border-top-color: rgba(236, 233, 245, 0.12) }
+          }
+        `
+
+        function installWorkbench() {
+          if (!document.body || document.getElementById('wb-open')) return
+
+          if (!document.getElementById('wb-style')) {
+            var wbStyle = document.createElement('style')
+            wbStyle.id = 'wb-style'
+            wbStyle.textContent = WB_CSS
+            ;(document.head || document.documentElement).appendChild(wbStyle)
+          }
+
+          var open = document.createElement('button')
+          open.id = 'wb-open'
+          open.type = 'button'
+          open.textContent = '总管工作台'
+          open.setAttribute('aria-label', '打开总管工作台')
+          document.body.appendChild(open)
+
+          var panel = document.createElement('div')
+          panel.id = 'wb'
+          panel.setAttribute('role', 'dialog')
+          panel.setAttribute('aria-label', '总管工作台')
+          panel.hidden = true
+          panel.innerHTML =
+            '<h2>总管工作台</h2>' +
+            '<p class="muted">按名称操作：导入扫描件、正文搜索、元数据、匹配规则；所有操作走本机后端。</p>' +
+            '<h3>导入与预检</h3>' +
+            '<label for="wb-path">扫描件路径（绝对路径）</label>' +
+            '<input id="wb-path" type="text" placeholder="/home/user/scan-001.pdf" />' +
+            '<div class="row">' +
+            '<div><label for="wb-title">导入标题</label><input id="wb-title" type="text" /></div>' +
+            '<div><label for="wb-tags">导入标签</label><input id="wb-tags" type="text" placeholder="标签A, 标签B" /></div>' +
+            '</div>' +
+            '<div class="row">' +
+            '<div><label for="wb-corr">导入通讯方</label><input id="wb-corr" type="text" /></div>' +
+            '<div><label for="wb-type">导入文档类型</label><input id="wb-type" type="text" /></div>' +
+            '</div>' +
+            '<button id="wb-preflight" type="button">预检扫描件</button>' +
+            '<button id="wb-import" type="button">导入并等待 OCR</button>' +
+            '<pre id="wb-import-out" class="out" role="status"></pre>' +
+            '<h3>正文搜索</h3>' +
+            '<label for="wb-q">搜索关键词</label>' +
+            '<input id="wb-q" type="text" placeholder="ORCHID LANTERN" />' +
+            '<button id="wb-search" type="button">搜索文档</button>' +
+            '<ul id="wb-hits" class="hits" aria-label="搜索结果"></ul>' +
+            '<pre id="wb-search-out" class="out" role="status"></pre>' +
+            '<h3>元数据</h3>' +
+            '<label for="wb-doc">文档 ID</label>' +
+            '<input id="wb-doc" type="text" inputmode="numeric" />' +
+            '<div class="row">' +
+            '<div><label for="wb-meta-tags">标签</label><input id="wb-meta-tags" type="text" placeholder="标签A, 标签B" /></div>' +
+            '<div><label for="wb-meta-corr">通讯方</label><input id="wb-meta-corr" type="text" /></div>' +
+            '</div>' +
+            '<label for="wb-meta-type">文档类型</label>' +
+            '<input id="wb-meta-type" type="text" />' +
+            '<button id="wb-meta-save" type="button">保存元数据</button>' +
+            '<pre id="wb-meta-out" class="out" role="status"></pre>' +
+            '<h3>匹配规则</h3>' +
+            '<label for="wb-rule-tag">规则标签名称</label>' +
+            '<input id="wb-rule-tag" type="text" placeholder="自动规则" />' +
+            '<label for="wb-rule-match">规则匹配词</label>' +
+            '<input id="wb-rule-match" type="text" placeholder="LANTERN" />' +
+            '<label for="wb-rule-algo">匹配算法</label>' +
+            '<select id="wb-rule-algo">' +
+            '<option value="1">任意单词</option>' +
+            '<option value="2">全部单词</option>' +
+            '<option value="3">精确匹配</option>' +
+            '<option value="4">正则表达式</option>' +
+            '<option value="5">模糊匹配</option>' +
+            '</select>' +
+            '<button id="wb-rule-preview" type="button">预演命中</button>' +
+            '<button id="wb-rule-create" type="button">创建规则</button>' +
+            '<button id="wb-rule-apply" type="button">回填执行</button>' +
+            '<pre id="wb-rule-out" class="out" role="status"></pre>' +
+            '<ul id="wb-rule-hits" class="hits" aria-label="规则命中结果"></ul>' +
+            '<h3>元数据预设</h3>' +
+            '<div class="row">' +
+            '<div><label for="wb-preset-name">预设名称</label><input id="wb-preset-name" type="text" /></div>' +
+            '<div><label for="wb-preset-tags">预设标签</label><input id="wb-preset-tags" type="text" /></div>' +
+            '</div>' +
+            '<div class="row">' +
+            '<div><label for="wb-preset-corr">预设通讯方</label><input id="wb-preset-corr" type="text" /></div>' +
+            '<div><label for="wb-preset-type">预设类型</label><input id="wb-preset-type" type="text" /></div>' +
+            '</div>' +
+            '<button id="wb-preset-save" type="button">保存预设</button>' +
+            '<button id="wb-preset-apply" type="button">应用预设到文档 ID</button>' +
+            '<label for="wb-preset-list">已有预设</label>' +
+            '<select id="wb-preset-list" aria-label="已有预设"></select>' +
+            '<pre id="wb-preset-out" class="out" role="status"></pre>' +
+            '<h3>标签健康</h3>' +
+            '<button id="wb-health" type="button">检查标签健康</button>' +
+            '<pre id="wb-health-out" class="out" role="status"></pre>'
+          document.body.appendChild(panel)
+
+          open.addEventListener('click', function () {
+            panel.hidden = !panel.hidden
+            open.setAttribute('aria-expanded', panel.hidden ? 'false' : 'true')
+            if (!panel.hidden) wbLoadPresets()
+          })
+
+          function splitNames(value) {
+            return String(value || '')
+              .split(/[,，]/)
+              .map(function (s) { return s.trim() })
+              .filter(Boolean)
+          }
+
+          function wbLoadPresets() {
+            wbApi('presets', null, 'GET')
+              .then(function (data) {
+                var select = document.getElementById('wb-preset-list')
+                if (!select) return
+                select.innerHTML = ''
+                ;(data.presets || []).forEach(function (p) {
+                  var option = document.createElement('option')
+                  option.value = p.name
+                  option.textContent = p.name
+                  select.appendChild(option)
+                })
+              })
+              .catch(function () {})
+          }
+
+          function bind(id, fn) {
+            var el = document.getElementById(id)
+            if (el) el.addEventListener('click', fn)
+          }
+
+          bind('wb-preflight', function () {
+            wbSet('wb-import-out', '正在预检……')
+            wbApi('preflight', { path: wbVal('wb-path') })
+              .then(function (d) {
+                wbSet('wb-import-out', JSON.stringify(d, null, 2))
+              })
+              .catch(function (e) { wbSet('wb-import-out', String(e), true) })
+          })
+
+          bind('wb-import', function () {
+            wbSet('wb-import-out', '正在导入并等待 OCR（约 6-20 秒）……')
+            wbApi('import', {
+              path: wbVal('wb-path'),
+              title: wbVal('wb-title'),
+              tags: splitNames(wbVal('wb-tags')),
+              correspondent: wbVal('wb-corr'),
+              documentType: wbVal('wb-type'),
+              wait: true,
+            })
+              .then(function (d) {
+                wbSet('wb-import-out', JSON.stringify(d, null, 2))
+                if (d.document && d.document.id) {
+                  var doc = document.getElementById('wb-doc')
+                  if (doc) doc.value = String(d.document.id)
+                }
+              })
+              .catch(function (e) { wbSet('wb-import-out', String(e), true) })
+          })
+
+          bind('wb-search', function () {
+            wbSet('wb-search-out', '正在搜索……')
+            wbLines('wb-hits', [])
+            wbApi('search', { query: wbVal('wb-q'), limit: 10 })
+              .then(function (d) {
+                wbSet('wb-search-out', '命中 ' + d.count + ' 份，显示 ' + (d.documents || []).length + ' 份')
+                ;(d.documents || []).forEach(function (doc) {
+                  var li = document.createElement('li')
+                  li.textContent = '#' + doc.id + ' · ' + (doc.title || '(无标题)') + ' — ' + (doc.snippet || '').slice(0, 80)
+                  var use = document.createElement('button')
+                  use.type = 'button'
+                  use.textContent = '填入文档 ID'
+                  use.setAttribute('aria-label', '把文档 ' + doc.id + ' 填入元数据')
+                  use.addEventListener('click', function () {
+                    var idInput = document.getElementById('wb-doc')
+                    if (idInput) idInput.value = String(doc.id)
+                  })
+                  li.appendChild(document.createElement('br'))
+                  li.appendChild(use)
+                  document.getElementById('wb-hits').appendChild(li)
+                })
+              })
+              .catch(function (e) { wbSet('wb-search-out', String(e), true) })
+          })
+
+          bind('wb-meta-save', function () {
+            wbSet('wb-meta-out', '正在保存元数据……')
+            wbApi('metadata', {
+              documentId: Number(wbVal('wb-doc')),
+              tags: splitNames(wbVal('wb-meta-tags')),
+              correspondent: wbVal('wb-meta-corr'),
+              documentType: wbVal('wb-meta-type'),
+            })
+              .then(function (d) { wbSet('wb-meta-out', JSON.stringify(d, null, 2)) })
+              .catch(function (e) { wbSet('wb-meta-out', String(e), true) })
+          })
+
+          function rulePayload() {
+            return {
+              tagName: wbVal('wb-rule-tag'),
+              match: wbVal('wb-rule-match'),
+              algorithm: Number(wbVal('wb-rule-algo')),
+              isInsensitive: true,
+            }
+          }
+
+          bind('wb-rule-preview', function () {
+            wbSet('wb-rule-out', '正在预演……')
+            wbLines('wb-rule-hits', [])
+            wbApi('rule/preview', rulePayload())
+              .then(function (d) {
+                wbSet('wb-rule-out', '预演命中 ' + d.hit_count + ' 份（只读，未修改变更）')
+                ;(d.hits || []).forEach(function (hit) {
+                  var li = document.createElement('li')
+                  li.textContent = '#' + hit.id + ' · ' + (hit.title || '') + ' — ' + (hit.reason || '') + ' — ' + (hit.snippet || '').slice(0, 80)
+                  document.getElementById('wb-rule-hits').appendChild(li)
+                })
+              })
+              .catch(function (e) { wbSet('wb-rule-out', String(e), true) })
+          })
+
+          bind('wb-rule-create', function () {
+            wbSet('wb-rule-out', '正在创建规则……')
+            wbApi('rule/create', rulePayload())
+              .then(function (d) { wbSet('wb-rule-out', JSON.stringify(d, null, 2)) })
+              .catch(function (e) { wbSet('wb-rule-out', String(e), true) })
+          })
+
+          bind('wb-rule-apply', function () {
+            wbSet('wb-rule-out', '正在回填（会给命中的现有文档写入标签）……')
+            var payload = rulePayload()
+            payload.dryRun = false
+            wbApi('rule/apply', payload)
+              .then(function (d) { wbSet('wb-rule-out', JSON.stringify(d, null, 2)) })
+              .catch(function (e) { wbSet('wb-rule-out', String(e), true) })
+          })
+
+          bind('wb-preset-save', function () {
+            wbSet('wb-preset-out', '正在保存预设……')
+            wbApi('presets', {
+              name: wbVal('wb-preset-name'),
+              tags: splitNames(wbVal('wb-preset-tags')),
+              correspondent: wbVal('wb-preset-corr'),
+              documentType: wbVal('wb-preset-type'),
+            })
+              .then(function (d) {
+                wbSet('wb-preset-out', '已保存 ' + (d.presets || []).length + ' 个预设')
+                wbLoadPresets()
+              })
+              .catch(function (e) { wbSet('wb-preset-out', String(e), true) })
+          })
+
+          bind('wb-preset-apply', function () {
+            wbSet('wb-preset-out', '正在应用预设……')
+            wbApi('presets/apply', {
+              name: wbVal('wb-preset-list'),
+              documentIds: [Number(wbVal('wb-doc'))],
+            })
+              .then(function (d) { wbSet('wb-preset-out', JSON.stringify(d, null, 2)) })
+              .catch(function (e) { wbSet('wb-preset-out', String(e), true) })
+          })
+
+          bind('wb-health', function () {
+            wbSet('wb-health-out', '正在检查……')
+            wbApi('health', null, 'GET')
+              .then(function (d) {
+                wbSet(
+                  'wb-health-out',
+                  '标签 ' + (d.tags || []).length + ' 个，通讯方 ' + (d.correspondents || []).length + ' 个，类型 ' +
+                    (d.documentTypes || []).length + ' 个；重名组 ' + (d.duplicateGroups || []).length + ' 个\n' +
+                    JSON.stringify(d, null, 2),
+                )
+              })
+              .catch(function (e) { wbSet('wb-health-out', String(e), true) })
+          })
+        }
+
         function tick() {
           if (ready || loading) return
           fetch('/__paperless/status', { cache: 'no-store' })
@@ -270,6 +628,158 @@
         }
 
         setTimeout(tick, 300)
+      })()
+    </script>
+    <script type="module">
+      // 总管 AI 可调用函数：声明在 acde.config.jsonc 的 actions 里，
+      // 处理器由这里的 acde:actions 注册；旧版 acdev 没有该模块时静默跳过。
+      (async () => {
+        let actions
+        try {
+          // 拼接 specifier：0.1.3 的 acdev check 还不认识 acde:actions（新版才提供），
+          // 这样既能在当前工具链构建，也能在新版运行时正常加载。
+          const mod = await import('acde' + ':' + 'actions')
+          actions = mod.actions
+        } catch (err) {
+          console.log('acde:actions 尚不可用：' + err)
+          return
+        }
+
+        async function waitReady(timeoutMs = 180000) {
+          const started = Date.now()
+          while (Date.now() - started < timeoutMs) {
+            try {
+              const res = await fetch('/__paperless/status', { cache: 'no-store' })
+              const info = await res.json()
+              if (info.phase === 'ready' || info.phase === 'degraded') return
+              if (info.phase === 'error') throw new Error(info.error || '后端启动失败')
+            } catch (err) {
+              if (String(err).indexOf('后端启动失败') >= 0) throw err
+            }
+            await new Promise((resolve) => setTimeout(resolve, 1000))
+          }
+          throw new Error('后端在 3 分钟内没有就绪')
+        }
+
+        async function call(path, payload) {
+          await waitReady()
+          const res = await fetch('/__paperless/manager/' + path, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(payload || {}),
+          })
+          const data = await res.json().catch(() => ({}))
+          if (!res.ok || (data && data.error)) {
+            throw new Error((data && data.error) || 'HTTP ' + res.status)
+          }
+          return data
+        }
+
+        const fail = (code, message) => ({ error: { code, message } })
+        const ok = (output) => ({ ok: true, output })
+
+        actions.handle('import_document', async (args, callInfo) => {
+          if (!args || typeof args.path !== 'string' || !args.path.trim()) return fail('bad_args', 'path 必填')
+          if (callInfo && callInfo.progress) callInfo.progress(0.05, '导入并等待 OCR')
+          const data = await call('import', {
+            path: args.path,
+            title: typeof args.title === 'string' ? args.title : '',
+            tags: Array.isArray(args.tags) ? args.tags : [],
+            correspondent: typeof args.correspondent === 'string' ? args.correspondent : '',
+            documentType: typeof args.documentType === 'string' ? args.documentType : '',
+            wait: true,
+          })
+          return ok(data)
+        })
+
+        actions.handle('search_documents', async (args) => {
+          if (!args || typeof args.query !== 'string') return fail('bad_args', 'query 必填')
+          return ok(
+            await call('search', {
+              query: args.query,
+              limit: Number.isFinite(args.limit) ? args.limit : 10,
+            }),
+          )
+        })
+
+        actions.handle('set_document_metadata', async (args) => {
+          if (!args || !Number.isInteger(args.documentId)) return fail('bad_args', 'documentId 必填')
+          return ok(
+            await call('metadata', {
+              documentId: args.documentId,
+              ...(Array.isArray(args.tags) ? { tags: args.tags } : {}),
+              ...(typeof args.correspondent === 'string' ? { correspondent: args.correspondent } : {}),
+              ...(typeof args.documentType === 'string' ? { documentType: args.documentType } : {}),
+            }),
+          )
+        })
+
+        actions.handle('create_matching_rule', async (args) => {
+          if (!args || typeof args.tagName !== 'string' || !args.tagName.trim()) return fail('bad_args', 'tagName 必填')
+          if (typeof args.match !== 'string') return fail('bad_args', 'match 必填')
+          return ok(
+            await call('rule/create', {
+              tagName: args.tagName,
+              match: args.match,
+              algorithm: Number.isInteger(args.algorithm) ? args.algorithm : 1,
+              isInsensitive: args.isInsensitive !== false,
+            }),
+          )
+        })
+
+        actions.handle('preview_matching_rule', async (args) => {
+          if (!args || typeof args.match !== 'string' || !args.match.trim()) return fail('bad_args', 'match 必填')
+          return ok(
+            await call('rule/preview', {
+              match: args.match,
+              algorithm: Number.isInteger(args.algorithm) ? args.algorithm : 1,
+              isInsensitive: args.isInsensitive !== false,
+              limit: Number.isFinite(args.limit) ? args.limit : 50,
+            }),
+          )
+        })
+
+        actions.handle('apply_matching_rule', async (args) => {
+          if (!args || typeof args.tagName !== 'string' || !args.tagName.trim()) return fail('bad_args', 'tagName 必填')
+          if (typeof args.match !== 'string') return fail('bad_args', 'match 必填')
+          return ok(
+            await call('rule/apply', {
+              tagName: args.tagName,
+              match: args.match,
+              algorithm: Number.isInteger(args.algorithm) ? args.algorithm : 1,
+              isInsensitive: args.isInsensitive !== false,
+              dryRun: args.dryRun !== false,
+            }),
+          )
+        })
+
+        actions.handle('get_processing_status', async (args) => {
+          if (!args || typeof args.taskId !== 'string' || !args.taskId) return fail('bad_args', 'taskId 必填')
+          return ok(await call('task', { taskId: args.taskId }))
+        })
+
+        actions.handle('analyze_library_health', async () => {
+          await waitReady()
+          const res = await fetch('/__paperless/manager/health', { cache: 'no-store' })
+          const data = await res.json()
+          if (!res.ok) throw new Error(data.error || 'HTTP ' + res.status)
+          return ok(data)
+        })
+
+        actions.handle('list_metadata_presets', async () => {
+          await waitReady()
+          const res = await fetch('/__paperless/manager/presets', { cache: 'no-store' })
+          const data = await res.json()
+          if (!res.ok) throw new Error(data.error || 'HTTP ' + res.status)
+          return ok(data)
+        })
+
+        actions.handle('apply_metadata_preset', async (args) => {
+          if (!args || typeof args.name !== 'string' || !Array.isArray(args.documentIds)) {
+            return fail('bad_args', 'name 和 documentIds 必填')
+          }
+          return ok(await call('presets/apply', { name: args.name, documentIds: args.documentIds }))
+        })
       })()
     </script>
   </body>

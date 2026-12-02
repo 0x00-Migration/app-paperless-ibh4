@@ -1,0 +1,200 @@
+[
+  {
+    "name": "import_document",
+    "description": "Import a scanned PDF or image from a local absolute path, wait until OCR finishes, and return the new document id, title, tags and a text snippet. Use this for the core feature 'upload a scanned PDF and search its text'.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": { "type": "string", "description": "Absolute path of the file to import" },
+        "title": { "type": "string", "description": "Optional document title" },
+        "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional tag names; missing tags are created" },
+        "correspondent": { "type": "string", "description": "Optional correspondent name; created if missing" },
+        "documentType": { "type": "string", "description": "Optional document type name; created if missing" }
+      },
+      "required": ["path"]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "taskId": { "type": "string" },
+        "status": { "type": "string" },
+        "document": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "integer" },
+            "title": { "type": "string" },
+            "tags": { "type": "array", "items": { "type": "string" } },
+            "correspondent": { "type": "string" },
+            "documentType": { "type": "string" },
+            "snippet": { "type": "string" }
+          }
+        }
+      }
+    },
+    "annotations": { "destructive": false, "toolRisk": "risky", "longRunning": true }
+  },
+  {
+    "name": "search_documents",
+    "description": "Search the archive by text in the body, title or original filename. Returns matching documents with id, title, created, tags and a snippet. Use this to verify OCR text is searchable.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": { "type": "string", "description": "Text to search for, for example LANTERN" },
+        "limit": { "type": "integer", "description": "Maximum results, default 10" }
+      },
+      "required": ["query"]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "query": { "type": "string" },
+        "count": { "type": "integer" },
+        "documents": { "type": "array", "items": { "type": "object" } }
+      }
+    },
+    "annotations": { "destructive": false, "toolRisk": "readOnly" }
+  },
+  {
+    "name": "set_document_metadata",
+    "description": "Set the tags, correspondent and document type of one document. Missing tags, correspondents and types are created. Returns the updated document.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "documentId": { "type": "integer", "description": "Document id" },
+        "tags": { "type": "array", "items": { "type": "string" }, "description": "Full list of tag names for the document" },
+        "correspondent": { "type": "string", "description": "Correspondent name" },
+        "documentType": { "type": "string", "description": "Document type name" }
+      },
+      "required": ["documentId"]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": { "document": { "type": "object" } }
+    },
+    "annotations": { "destructive": false, "toolRisk": "risky" }
+  },
+  {
+    "name": "create_matching_rule",
+    "description": "Create or update an auto-tagging rule on a tag: matching_algorithm 1=any word, 2=all words, 3=exact, 4=regex, 5=fuzzy. Newly imported documents whose text matches get the tag automatically.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "tagName": { "type": "string", "description": "Tag that the rule belongs to" },
+        "match": { "type": "string", "description": "Matching words or pattern" },
+        "algorithm": { "type": "integer", "description": "1 any, 2 all, 3 exact, 4 regex, 5 fuzzy; default 1" },
+        "isInsensitive": { "type": "boolean", "description": "Case-insensitive, default true" }
+      },
+      "required": ["tagName", "match"]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": { "tag": { "type": "object" } }
+    },
+    "annotations": { "destructive": false, "toolRisk": "risky" }
+  },
+  {
+    "name": "preview_matching_rule",
+    "description": "Dry run: list which existing documents a matching rule would hit, with the matched reason and a snippet. Does not create tags or change documents.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "match": { "type": "string" },
+        "algorithm": { "type": "integer", "description": "1 any, 2 all, 3 exact, 4 regex, 5 fuzzy; default 1" },
+        "isInsensitive": { "type": "boolean" },
+        "limit": { "type": "integer" }
+      },
+      "required": ["match"]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "hit_count": { "type": "integer" },
+        "hits": { "type": "array", "items": { "type": "object" } },
+        "mutated": { "type": "boolean" }
+      }
+    },
+    "annotations": { "destructive": false, "toolRisk": "readOnly" }
+  },
+  {
+    "name": "apply_matching_rule",
+    "description": "Backfill a matching rule to existing documents: add its tag (and optional correspondent or document type) to every document that matches. dryRun defaults to true; pass dryRun false to write.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "tagName": { "type": "string" },
+        "match": { "type": "string" },
+        "algorithm": { "type": "integer" },
+        "isInsensitive": { "type": "boolean" },
+        "correspondent": { "type": "string" },
+        "documentType": { "type": "string" },
+        "dryRun": { "type": "boolean", "description": "Default true; false writes the changes" }
+      },
+      "required": ["tagName", "match"]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "dryRun": { "type": "boolean" },
+        "hit_count": { "type": "integer" },
+        "document_ids": { "type": "array", "items": { "type": "integer" } }
+      }
+    },
+    "annotations": { "destructive": true, "toolRisk": "risky" }
+  },
+  {
+    "name": "get_processing_status",
+    "description": "Get the status and result of an import/OCR task by task id.",
+    "inputSchema": {
+      "type": "object",
+      "properties": { "taskId": { "type": "string" } },
+      "required": ["taskId"]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": { "taskId": { "type": "string" }, "status": { "type": "string" }, "result": { "type": "object" } }
+    },
+    "annotations": { "destructive": false, "toolRisk": "readOnly" }
+  },
+  {
+    "name": "analyze_library_health",
+    "description": "Report tags, correspondents and document types with document counts, plus groups of near-duplicate names. Read-only.",
+    "inputSchema": { "type": "object", "properties": {} },
+    "outputSchema": {
+      "type": "object",
+      "properties": {
+        "tags": { "type": "array", "items": { "type": "object" } },
+        "correspondents": { "type": "array", "items": { "type": "object" } },
+        "documentTypes": { "type": "array", "items": { "type": "object" } },
+        "duplicateGroups": { "type": "array", "items": { "type": "object" } }
+      }
+    },
+    "annotations": { "destructive": false, "toolRisk": "readOnly" }
+  },
+  {
+    "name": "list_metadata_presets",
+    "description": "List saved metadata presets (name plus tags, correspondent and document type).",
+    "inputSchema": { "type": "object", "properties": {} },
+    "outputSchema": {
+      "type": "object",
+      "properties": { "presets": { "type": "array", "items": { "type": "object" } } }
+    },
+    "annotations": { "destructive": false, "toolRisk": "readOnly" }
+  },
+  {
+    "name": "apply_metadata_preset",
+    "description": "Apply a saved metadata preset to one or more documents: adds the preset tags and sets its correspondent and type.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "documentIds": { "type": "array", "items": { "type": "integer" } }
+      },
+      "required": ["name", "documentIds"]
+    },
+    "outputSchema": {
+      "type": "object",
+      "properties": { "applied": { "type": "integer" }, "documents": { "type": "array", "items": { "type": "object" } } }
+    },
+    "annotations": { "destructive": false, "toolRisk": "risky" }
+  }
+]
