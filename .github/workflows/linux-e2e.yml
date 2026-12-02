@@ -44,7 +44,7 @@ jobs:
             .cache/runtime/blobs
             public/runtime/rootfs.tar.gz
             public/runtime/manifest.json
-          key: paperless-runtime-3.5.1-amd64
+          key: paperless-runtime-3.5.1-amd64-chi-sim
 
       - name: Build linux/amd64 runtime
         run: python3 scripts/fetch-runtime.py

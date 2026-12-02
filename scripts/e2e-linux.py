@@ -14,6 +14,7 @@ import http.client
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -25,6 +26,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MARKER = "ZORBLAX-7731"
+MARKER_EN = "LANTERN"
+MARKER_ZH = "归档编号"
 RULE_WORD = "INVOICE-ARCHIVE"
 NOMATCH_WORD = "MEMO-9915"
 
@@ -145,17 +148,41 @@ def api(client: Client, method: str, path: str, payload: dict | None = None, fil
 
 
 def upload(client: Client, pdf: Path) -> str:
-    content = pdf.read_bytes()
+    return upload_bytes(client, pdf.name, pdf.read_bytes())
+
+
+def upload_bytes(client: Client, filename: str, content: bytes) -> str:
     status, task_id = api(
         client,
         "POST",
         "/api/documents/post_document/",
         {},
-        {"document": (pdf.name, content, "application/pdf")},
+        {"document": (filename, content, "application/pdf")},
     )
     if status not in (200, 201):
         raise SystemExit(f"上传失败 {status}: {task_id}")
     return str(task_id).strip('"')
+
+
+def wait_failure(client: Client, task_id: str, timeout: float = 180) -> dict:
+    """等一个预期失败的任务进入 failure/revoked；成功则报错。"""
+    started = time.time()
+    last_state = ""
+    while time.time() - started < timeout:
+        status, data = api(client, "GET", f"/api/tasks/?task_id={urllib.parse.quote(task_id)}")
+        results = (data or {}).get("results", []) if isinstance(data, dict) else []
+        if results:
+            item = results[0]
+            state = str(item.get("status") or "").lower()
+            if state != last_state:
+                log(f"任务 {task_id[:8]} 状态 {state or '?'}（预期失败）")
+                last_state = state
+            if state in ("failure", "revoked"):
+                return item
+            if state == "success":
+                raise SystemExit(f"损坏文件不应处理成功：{task_id}")
+        time.sleep(1)
+    raise SystemExit(f"等待任务失败超时（最后状态 {last_state or '无记录'}）")
 
 
 def wait_search(client: Client, query: str, timeout: float = 120) -> dict:
@@ -375,6 +402,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--package", default=".acde")
     parser.add_argument("--data", default="/tmp/paperless-e2e")
+    parser.add_argument("--ocr-language", default=None, help="覆盖 PAPERLESS_OCR_LANGUAGE，例如 eng+chi_sim")
     parser.add_argument("--keep", action="store_true")
     args = parser.parse_args()
 
@@ -404,6 +432,8 @@ def main() -> int:
         "PORT": "3000",
         "NODE_ENV": "production",
     }
+    if args.ocr_language:
+        env["PAPERLESS_OCR_LANGUAGE"] = args.ocr_language
 
     backend_log = open(data / "backend.log", "wb")
     backend = subprocess.Popen(
@@ -466,6 +496,12 @@ def main() -> int:
         if status not in (302, 303) or "/accounts/login" in headers.get("location", ""):
             raise SystemExit(f"退出后重新登录失败：HTTP {status} -> {headers.get('location')}")
         log("退出并重新登录成功 ✓")
+
+        # 2c) 损坏文件应失败，之后队列仍能处理正常文件
+        bad = b"%PDF-1.4\n% this is deliberately not a valid scan\n"
+        task = upload_bytes(client, "scan-bad.pdf", bad)
+        wait_failure(client, task)
+        log("损坏 PDF 任务按预期失败，队列未被阻塞 ✓")
 
         # 3) 上传前搜索唯一词，应为 0
         before = search(client, MARKER)
@@ -562,6 +598,58 @@ def main() -> int:
             raise SystemExit("OCR 正文中没有第三份文件的词")
         log("不匹配文件未误贴 ✓")
 
+        # 8.2) 第二份英文图片型扫描件：页面印 ORCHID LANTERN，文件名/标题不含该词
+        task = upload(client, ROOT / "test-data" / "scan-001.pdf")
+        task_item = wait_task(client, task, label="scan-001-orchid")
+        related = (task_item or {}).get("related_document_ids") or []
+        if related:
+            orchid_id = related[0]
+        else:
+            hit = wait_search(client, MARKER_EN)
+            orchid_id = hit["results"][0]["id"]
+        status, orchid_doc = api(client, "GET", f"/api/documents/{orchid_id}/")
+        if status != 200 or MARKER_EN.lower() not in (orchid_doc.get("content") or "").lower():
+            raise SystemExit(f"scan-001 正文没有 {MARKER_EN}：{status} {(orchid_doc or {}).get('content', '')[:200]!r}")
+        if MARKER_EN.lower() in (orchid_doc.get("title") or "").lower() or MARKER_EN.lower() in (
+            orchid_doc.get("original_file_name") or ""
+        ).lower():
+            raise SystemExit("scan-001 的标题或文件名包含测试词，不能证明命中来自 OCR 正文")
+        wait_doc_in_search(client, MARKER_EN, orchid_id)
+        log(f"scan-001 搜索命中 {orchid_id}，正文含 ORCHID {MARKER_EN} ✓")
+
+        # 8.3) 中文图片型扫描件：仅记录实际 OCR 效果（需要 chi_sim 语言包）
+        zh_result: dict = {}
+        task = upload(client, ROOT / "test-data" / "scan-zh-001.pdf")
+        task_item = wait_task(client, task, label="scan-zh-001")
+        related = (task_item or {}).get("related_document_ids") or []
+        if related:
+            zh_id = related[0]
+        else:
+            _, listing = api(client, "GET", "/api/documents/?ordering=-id&page_size=1")
+            zh_id = (listing or {}).get("results", [{}])[0].get("id")
+        if zh_id:
+            status, zh_doc = api(client, "GET", f"/api/documents/{zh_id}/")
+            content = (zh_doc or {}).get("content") or ""
+            flat = re.sub(r"\s+", "", content)
+            found = MARKER_ZH in flat
+            search_ok = False
+            try:
+                got = search(client, "归档")
+                search_ok = any(d["id"] == zh_id for d in got.get("results", []))
+                log(f"中文搜索 归档：count={got.get('count', 0)}，目标文档出现={search_ok}")
+            except SystemExit as exc:
+                log(f"中文搜索 归档 未成功：{exc}")
+            log(f"中文 OCR 正文（{len(content)} 字）：{content[:200]}")
+            log(f"中文唯一词 {MARKER_ZH} {'命中' if found else '未命中'}（仅记录，不作为失败）")
+            zh_result = {
+                "document_id": zh_id,
+                "marker_found": found,
+                "search_hit": search_ok,
+                "content_excerpt": content[:400],
+            }
+        else:
+            log("中文 OCR 未返回关联文档（仅记录）")
+
         # 8.5) 可调用动作（actions）：资源发现 → 搜索 → 建规则 → 导入 → 改元数据
         inbox = data / "inbox"
         inbox.mkdir(exist_ok=True)
@@ -588,6 +676,18 @@ def main() -> int:
         status, created = action("create_tag_rule", {"name": "动作规则", "match": "MEMO-9915", "algorithm": "any"})
         if status not in (200, 201):
             raise SystemExit(f"动作 create_tag_rule 失败：{status} {created}")
+        status, preview = action("preview_tag_rule", {"match": RULE_WORD, "algorithm": "any"})
+        preview_ids = [hit["id"] for hit in (preview or {}).get("hits", [])]
+        if status != 200 or matched_id not in preview_ids or (preview or {}).get("mutated") is not False:
+            raise SystemExit(f"动作 preview_tag_rule 失败：{status} {preview}")
+        _, after_preview = api(client, "GET", f"/api/documents/{matched_id}/")
+        if after_preview["tags"] != matched_doc["tags"]:
+            raise SystemExit("规则预演修改了文档标签")
+        status, preview_miss = action("preview_tag_rule", {"match": NOMATCH_WORD, "algorithm": "any"})
+        preview_miss_ids = [hit["id"] for hit in (preview_miss or {}).get("hits", [])]
+        if status != 200 or matched_id in preview_miss_ids or miss_id not in preview_miss_ids:
+            raise SystemExit(f"动作 preview_tag_rule 只读命中范围不正确：{status} {preview_miss}")
+        log(f"规则预演：{RULE_WORD} 命中 {preview_ids}，{NOMATCH_WORD} 命中 {preview_miss_ids}，未修改标签 ✓")
         status, imported = action("import_scanned_document", {"resource_id": "resource-001.pdf"})
         if status not in (200, 201) or not imported.get("accepted"):
             raise SystemExit(f"动作 import_scanned_document 失败：{status} {imported}")
@@ -601,6 +701,7 @@ def main() -> int:
             "document_id": doc_id,
             "matched_document_id": matched_id,
             "nomatch_document_id": miss_id,
+            "chinese_ocr": zh_result,
             "timings": timings,
         }
 

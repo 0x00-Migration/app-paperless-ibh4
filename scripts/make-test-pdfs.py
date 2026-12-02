@@ -19,32 +19,58 @@ OUT = ROOT / "test-data"
 
 PAGES = [
     {
+        "file": "scan-001.pdf",
+        "title": "SCAN RECORD",
+        "lines": ["ORCHID LANTERN", "Filing copy", "Page 1 of 1"],
+        "noise": 7,
+        "font": "latin",
+    },
+    {
+        "file": "scan-zh-001.pdf",
+        "title": "扫描归档记录",
+        "lines": ["会议纪要", "归档编号 A123", "第 1 页"],
+        "noise": 8,
+        "font": "cjk",
+    },
+    {
         "file": "scan-01-marker.pdf",
         "title": "ARCHIVE SHEET",
         "lines": ["ZORBLAX-7731", "Quarterly filing copy", "Page 1 of 1"],
         "noise": 1,
+        "font": "latin",
     },
     {
         "file": "scan-02-match.pdf",
         "title": "SUPPLIER RECEIPT",
         "lines": ["INVOICE-ARCHIVE", "QUIBBERT-4820", "Total 42.00"],
         "noise": 2,
+        "font": "latin",
     },
     {
         "file": "scan-03-nomatch.pdf",
         "title": "GENERAL MEMO",
         "lines": ["MEMO-9915", "Team offsite notes", "Please recycle"],
         "noise": 3,
+        "font": "latin",
     },
 ]
 
+LATIN_FONTS = (
+    "/System/Library/Fonts/Supplemental/Arial.ttf",
+    "/System/Library/Fonts/Helvetica.ttc",
+    "/Library/Fonts/Arial.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+)
+CJK_FONTS = (
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
+)
 
-def font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    for candidate in (
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "/System/Library/Fonts/Helvetica.ttc",
-        "/Library/Fonts/Arial.ttf",
-    ):
+
+def font(size: int, kind: str = "latin") -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for candidate in CJK_FONTS if kind == "cjk" else LATIN_FONTS:
         if Path(candidate).exists():
             try:
                 return ImageFont.truetype(candidate, size)
@@ -66,17 +92,17 @@ def render(page: dict) -> Image.Image:
         draw.point((x, y), fill=(v, v, v - 2))
 
     y = 260
-    draw.text((220, y), page["title"], font=font(64), fill=(28, 28, 34))
+    draw.text((220, y), page["title"], font=font(64, page["font"]), fill=(28, 28, 34))
     y += 140
     draw.line((220, y, W - 220, y), fill=(70, 70, 80), width=3)
     y += 120
     for line in page["lines"]:
-        draw.text((220, y), line, font=font(78), fill=(20, 20, 26))
+        draw.text((220, y), line, font=font(78, page["font"]), fill=(20, 20, 26))
         y += 150
 
     # 页脚横线与“签名”
     draw.line((220, H - 320, W - 220, H - 320), fill=(120, 120, 130), width=2)
-    draw.text((220, H - 270), "Scanned copy - no text layer", font=font(34), fill=(90, 90, 100))
+    draw.text((220, H - 270), "Scanned copy - no text layer", font=font(34, page["font"]), fill=(90, 90, 100))
     return img
 
 

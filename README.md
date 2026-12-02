@@ -27,8 +27,8 @@ Star Hunter 比赛作品 · 参赛账号 `ibh4` · 应用 ID `paperless` · 目�
 - `server.ts`：薄 Bun 后端。解包运行时、拉起子进程、同源反向代理（HTTP + WebSocket）、
   首次启动创建管理员、可调用动作（actions）端点。
 - `scripts/fetch-runtime.py`：可重跑的运行时构建脚本。按 digest 拉取上游镜像层，
-  解包 rootfs（处理 whiteout、符号链接、硬链接），编译 Redis，做 x86_64 与语言包断言，
-  再确定性打包。
+  解包 rootfs（处理 whiteout、符号链接、硬链接），编译 Redis，补装中英文 OCR 语言包，
+  做 x86_64 与语言包断言，再确定性打包。
 - `acde.config.jsonc`：Dopame 应用清单（`entry` 为 `/`，页面由后端渲染）。
 - `scripts/e2e-linux.py`：linux/amd64 端到端验收。
 
@@ -43,11 +43,18 @@ Star Hunter 比赛作品 · 参赛账号 `ibh4` · 应用 ID `paperless` · 目�
 - **不导出 `LD_LIBRARY_PATH`**：垫片是 `#!/bin/sh` 脚本，若全局设置该变量，宿主的
   `/bin/sh` 会先加载随包 glibc 并以 `stack smashing` 崩溃（实测）。
 - **语言数据**：上游镜像没有设置 `TESSDATA_PREFIX`（依赖编译期绝对路径），重定位后
-  指向 `<rootfs>/usr/share/tesseract-ocr/5/tessdata`。
+  指向 `<rootfs>/usr/share/tesseract-ocr/5/tessdata`。镜像原有 eng/deu/fra/spa/ita/osd，
+  构建时另加固定版本的 `chi_sim.traineddata`（tessdata_fast，SHA-256 记录在
+  `public/runtime/manifest.json`）；默认 OCR 语言为 `eng+chi_sim`，可用
+  `PAPERLESS_OCR_LANGUAGE` 覆盖。
 - **Ghostscript**：`GS_LIB` 指向 `<rootfs>/usr/share/ghostscript/10.05.1/{Resource/Init,lib,...}`
   （只认版本号目录，避免误选 `fonts/`）。
 - **OCR 输出**：`PAPERLESS_OCR_OUTPUT_TYPE=pdf`，输出可搜索 PDF，避免把 OCR 主链路
   绑定到 PDF/A 转换；Ghostscript PDF/A 在本运行时也可用（构建探针实测 rc=0）。
+- **规则预演（新增）**：`preview_tag_rule` 动作直接调用上游 `documents.matching.matches`，
+  在现有文档上只读预览新规则会命中哪些文档、命中词和正文片段；不创建标签、不修改文档。
+- **首次启动体验**：启动页同时使用 `<meta refresh>` 和 JS 定时刷新兜底；创建管理员表单的
+  每个输入框都有 `label for`，便于窗口层和辅助技术按名称定位。
 
 ## 3. 随包服务与通信方式
 
@@ -66,8 +73,9 @@ Bun 后端（acde 私有 Unix socket）
 - 媒体、消费目录、导出目录、临时目录：`<数据目录>/{media,consume,export,tmp}`。
 - 密钥：`<数据目录>/secret_key`（首次启动随机生成，权限 600）。
 - 评审机不需要 Python、Redis、Tesseract、Ghostscript 或任何 OCR 工具，全部随包；
-  OCR 完全离线（Tesseract 5.5.0，`eng` 语言包随包；镜像内还带有 deu/fra/spa/ita/osd）。
+  OCR 完全离线（Tesseract 5.5.0，随包 eng 与 chi_sim，另有 deu/fra/spa/ita/osd）。
 - 单用户、SQLite、一个 Celery worker（`--concurrency 1`），一次处理一份文档。
+  本机实测单页 OCR 期间随包子进程 RSS 峰值约 720 MB，加 Bun 后端约 770 MB。
 
 ## 4. 现场安装服务
 
@@ -85,14 +93,17 @@ Bun 后端（acde 私有 Unix socket）
 ## 6. 四项核心验收步骤
 
 测试材料在 [`test-data/`](./test-data/)，均为自造、可公开提交的扫描件，
-不含真实证件、发票或病历。三份 PDF 都是先用位图绘制再写入 PDF，并已用 pypdf 断言无文字层。
+不含真实证件、发票或病历。PDF 都是先用位图绘制再写入 PDF，并已用 pypdf 断言无文字层。
+`scan-001.pdf` 是英文图片页（`ORCHID LANTERN`），`scan-zh-001.pdf` 是中文图片页
+（`会议纪要 / 归档编号 A123`），文件名和 Paperless 标题都不含这些正文词。
 
 ### 6.1 管理员登录
 空数据目录启动 → 创建管理员 → 登录 → 退出 → 重新登录。
 
 ### 6.2 扫描 PDF 的 OCR 与全文搜索
-上传 `test-data/scan-01-marker.pdf`（纯图片页，页面印有 `ZORBLAX-7731`），
-等待任务完成，搜索该词能打开该文档。文件名与标题均不含该词，证明命中来自 OCR 正文。
+上传 `test-data/scan-001.pdf`（纯图片页，页面印有 `ORCHID LANTERN`），
+等待任务完成，搜索 `LANTERN` 能打开该文档。文件名与标题均不含该词，证明命中来自 OCR 正文。
+回归用的 `scan-01-marker.pdf`（`ZORBLAX-7731`）仍在同一套 E2E 中执行。
 
 ### 6.3 文档元数据
 给文档添加标签、通讯方、文档类型 → 保存 → 刷新 → 关闭并重开应用 → 三个字段仍在。
@@ -101,6 +112,11 @@ Bun 后端（acde 私有 Unix socket）
 新建标签“归档-自动”，匹配算法“任意单词”，匹配内容 `INVOICE-ARCHIVE`；
 导入 `test-data/scan-02-match.pdf` 自动贴标签；导入 `test-data/scan-03-nomatch.pdf`（`MEMO-9915`）
 不应被误贴。
+
+### 6.5 中文扫描件（附加记录）
+导入 `test-data/scan-zh-001.pdf`，默认 `eng+chi_sim` OCR 后搜索“归档”。
+本机实测：`会议纪要`、`归档编号 A123` 识别正确，“归档”可搜到该文档；
+标题行被误识为 `Ata Aid`。中文识别质量单独记录，不作为四项核心验收的失败条件。
 
 ## 7. 可调用动作（actions）
 
@@ -117,97 +133,106 @@ acdev 0.1.3 的清单 schema **没有** `actions`/`acde:actions` 字段（已核
 | POST | `/__paperless/actions/import_scanned_document` | `{resource_id}` → 任务 ID |
 | POST | `/__paperless/actions/set_document_metadata` | `{document_id,tags?,correspondent?,document_type?}` |
 | POST | `/__paperless/actions/create_tag_rule` | `{name,match,algorithm?}` |
+| POST | `/__paperless/actions/preview_tag_rule` | `{match,algorithm?,limit?}` → 只读预演命中文档、原因、正文片段 |
 
 `resource_id` 的发现方式：管理端把文件放入 `<数据目录>/inbox/`，
 文件名即 `resource_id`，由 `GET /__paperless/actions/resources` 列出。
 
-实际验证到：在 linux/amd64 的端到端测试里，五个端点均通过真实登录会话调用成功
-（见第 8 节）。平台级“总管调用”通路尚未上线，未验证。
+实际验证到：在 linux/amd64 的端到端测试里，六个端点均通过真实登录会话调用成功
+（见第 8 节）。`preview_tag_rule` 直接调用上游 `documents.matching.matches`，返回
+`evaluated`、`hits[{id,title,reason,snippet}]`，并显式返回 `mutated:false`。
+平台级“总管调用”通路尚未上线，未验证。
 
 ## 8. 实测记录
 
 | 项目 | 结果 |
+| 项目 | 结果 |
 | --- | --- |
-| 构建（ubuntu-24.04 x86_64，GitHub Actions） | 通过；`acdev check --platform linux` / `acdev build` 成功 |
-| linux/amd64 端到端（登录/退出重登→上传→OCR→搜索→元数据→规则→actions→重启） | **通过**，提交 `c044854` |
-| 安装包大小 | `.acde` 1018 MB（Actions 产物 zip 1,061,584,893 字节 ≈ 1.01 GB） |
-| 首次启动用时（空数据目录） | **39.0 秒**（解包 15.7s / Redis 15.9s / 迁移 24.2s / 索引 27.8s / Web 34.8s / worker 39.0s） |
-| 单页 OCR 耗时 | **6.3 秒**（第一份），第二份 6.1 秒（含规则匹配） |
-| Actions 产物 | `package-c044854...`，见 CI 链接 |
-| macOS 调试 | 未做窗口实测；仅在 macOS 上完成 `acdev check --platform linux`、Bun 构建与脚本校验 |
-| Dopame 实际窗口测试 | **未实测**（本机无 QEMU/容器运行时，详见第 9 节） |
+| 构建（Windows 11 + WSL2 Ubuntu 24.04 x86_64，本机） | 通过；`acdev check --platform linux` / `acdev build` 成功 |
+| linux/amd64 端到端（空数据目录 + 安装包） | **通过**（Windows/WSL2 本机，提交见第 12 节） |
+| 安装包大小 | `.acde` **1020 MB**；运行时 `rootfs.tar.gz` 1020 MB |
+| 首次启动用时（空数据目录） | **45–47 秒**（runtime 16.8s / Redis 17.0s / migrate 27.4s / index 31.6s / web 39.9s / worker 45.0s；重复运行 46–47s） |
+| 单页 OCR 耗时 | **6.1 秒**（第一份英文），第二份 6.1 秒；中文件 6.1 秒 |
+| 内存 | 单页 OCR 期间随包子进程 RSS 峰值 **720 MB**，加 Bun 后端约 770 MB |
+| 断网 OCR | 在 `unshare -n` 空网络命名空间内跑完整 E2E：**通过**（启动 46.0s，OCR 6.1s） |
+| 损坏文件恢复 | 损坏 PDF 任务 `failure` 后，后续正常 PDF 继续处理并搜到 ✓ |
+| 中文扫描件 | `会议纪要`、`归档编号 A123` 识别正确，搜索“归档”命中该文档；标题行误识为 `Ata Aid` |
+| acdev 窗口层（WSLg） | 启动进度页、创建管理员页正常渲染；输入框均有可访问名称。headless 下按钮默认提交未触发，用同源请求完成创建，需 Dopame 实机复核 |
+| Mac 交接 | 远端没有 `handoff/mac-paperless` 分支；`main` 已包含 Mac 侧全部提交，本轮全部沿用 |
 
-E2E 实测输出（`scripts/e2e-linux.py`，GitHub Actions `ubuntu-24.04` x86_64）：
+E2E 实测输出（`scripts/e2e-linux.py`，Windows 11 + WSL2 Ubuntu 24.04 x86_64，本机安装包）：
 
 ```
-[e2e] 后端就绪，用时 39.0 秒；内部阶段 {'runtime': 15686, 'redis': 15908, 'migrate': 24170, 'index': 27814, 'web': 34760, 'worker': 38966, 'ready': 38967}
+[e2e] 后端就绪，用时 45.0 秒；内部阶段 {'runtime': 16779, 'redis': 17018, 'migrate': 27423, 'index': 31550, 'web': 39889, 'worker': 45001, 'ready': 45001}
 [e2e] 管理员已创建
 [e2e] 管理员登录成功
 [e2e] 退出并重新登录成功 ✓
+[e2e] 损坏 PDF 任务按预期失败，队列未被阻塞 ✓
 [e2e] 上传前搜索 = 0 ✓
-[e2e] 已上传，任务 d7a0e89c-6c88-4cab-b6db-3c74a5f61ca7
-[e2e] 任务 d7a0e89c 状态 pending（scan-01-marker）
-[e2e] 任务 d7a0e89c 状态 started（scan-01-marker）
-[e2e] 任务 d7a0e89c 状态 success（scan-01-marker）
-[e2e] OCR 任务完成，用时 6.3 秒
+[e2e] OCR 任务完成，用时 6.1 秒
 [e2e] 搜索命中文档 1，正文含 ZORBLAX-7731 ✓
 [e2e] 元数据保存成功 ✓
-[e2e] 规则已创建：正文含 INVOICE-ARCHIVE → 标签 归档-自动
-[e2e] 任务 611b389c（scan-02-match）success
-[e2e] scan-02 关联文档：[2]
 [e2e] 规则命中，自动贴上 归档-自动，且可被正文搜索 ✓
-[e2e] 任务 ad4c64ed（scan-03-nomatch）success
-[e2e] scan-03 关联文档：[3]
 [e2e] 不匹配文件未误贴 ✓
-[e2e] 任务 4ff689de（action-import）success
+[e2e] scan-001 搜索命中 4，正文含 ORCHID LANTERN ✓
+[e2e] 中文搜索 归档：count=2，目标文档出现=True
+[e2e] 中文唯一词 归档编号 命中（仅记录，不作为失败）
+[e2e] 规则预演：INVOICE-ARCHIVE 命中 [2]，MEMO-9915 命中 [3]，未修改标签 ✓
 [e2e] actions：resources/search/rule/import/metadata 均可调用 ✓
 [e2e] 重启后搜索与元数据保持 ✓
-E2E_RESULT {"document_id": 1, "matched_document_id": 2, "nomatch_document_id": 3, "timings": {"boot": 39.0, "ocr_marker": 6.3, "ocr_match": 6.1}}
+E2E_RESULT {"document_id": 1, "matched_document_id": 2, "nomatch_document_id": 3, "chinese_ocr": {"document_id": 5, "marker_found": true, "search_hit": true, "content_excerpt": "Ata Aid\n\n会 议 纪要\n归档 编号 A123\nea il ou\n\nScanned copy - no text layer"}, "timings": {"boot": 45.0, "ocr_marker": 6.1, "ocr_match": 6.1}}
 ```
 
-同一构造在 CI 上两次实测首次启动为 39–51 秒（缓存与机器负载不同）。
+同一安装在 `unshare -n` 隔离网络中复跑：`OFFLINE_EXIT=0`，启动 46.0s，OCR 6.1s，
+说明 OCR 与索引链路不依赖外网。
 
-CI：
+CI（Mac 侧历史运行）：
 - 构建与检查：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46712180574
 - linux/amd64 端到端：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46712180556
 
 ## 9. 已知限制与未验证事项
 
-- **Dopame 实际窗口未实测**：开发机（Apple Silicon macOS）没有 Docker/Colima/podman，
-  且需要管理员密码才能安装；UTM 自带的 QEMU 以 XPC 服务形式运行，不能作为独立
-  `qemu-system-x86_64` 使用。因此改用 GitHub Actions 的 Ubuntu 24.04 x86_64 做真实
-  linux/amd64 集成测试；窗口层、多窗口行为未在 Dopame 上验证。
-- **macOS 未实测**：随包运行时是 x86_64 Linux，无法在 macOS 执行；本机只做了
-  `acdev check --platform linux`、Bun 构建与脚本语法检查。E2E 用 `bun --preload
-  acde-listen.js` 模拟 Dopame 的私有 Unix socket 启动方式。
-- OCR 语言默认 `eng`；镜像内另有 deu/fra/spa/ita/osd，其他语言需在
-  `PAPERLESS_OCR_LANGUAGE` 指定并另带语言包。
+- **Dopame OS 实机安装仍在验证**：Windows 11 + WSL2 已具备 `/dev/kvm`，QEMU 与 UEFI
+  固件已安装，`acdev vm fetch` 正在下载 Dopame OS x86_64 镜像；镜像较大，下载完成前
+  不以“已实机通过”表述。当前证据是安装包在 WSL2 的 linux/amd64 上从空数据目录完整跑通。
+- **acdev dev 窗口层只做了基础验证**：WSLg 下启动页、创建管理员页正常渲染，输入框
+  可按“用户名/密码/邮箱”定位；headless 会话中按钮点击和回车没有触发表单默认提交，
+  本轮改用同源请求完成创建。Dopame 实机/VM 中需再点一次真实按钮确认。
+- **中文 OCR 质量有限**：`chi_sim` 对自造 Noto 字体扫描页能识别“会议纪要/归档编号”，
+  但会把标题行误识为 `Ata id`，部分词有错字；中文只作为附加记录，不纳入四项核心验收。
+- OCR 语言默认 `eng+chi_sim`；其他语言需在 `PAPERLESS_OCR_LANGUAGE` 指定并另带语言包。
 - OCR 输出类型固定为 `pdf`（可搜索 PDF）。PDF/A 转换不是核心验收项；
   Ghostscript 随包且探针可成功执行 PDF/A，但主链路不依赖它。
 - 未验收多用户、邮件收取、AI 向量检索等上游可选功能。
 - acdev 0.1.3 无 actions schema，平台级动作调用通路未验证（见第 7 节）；
-  actions 已在真实登录会话下按同源 HTTP 接口逐项验证。
+  actions 与规则预演已在真实登录会话下按同源 HTTP 接口逐项验证。
 - 未在 Dopame 实机上验证窗口尺寸/多窗口/关窗重启；`SIGTERM` 子进程收尾与
   重启持久化已在 linux/amd64 E2E 中验证。
 
 ## 10. 构建与复现
 
-前置：Linux x86_64（或 CI）、Bun ≥ 1.4、acdev 0.1.3、Python 3.10+、gcc/make/tar/file。
+前置：Linux x86_64（或在 Windows 11 的 WSL2 Ubuntu 24.04 中）、Bun ≥ 1.4、
+acdev 0.1.3、Python 3.10+、gcc/make/tar/file。构建运行时不依赖宿主 Tesseract/Redis。
 
 ```sh
 curl -fsSL https://pkgs.dopame.ai/acdev/install.sh | sh -s -- --version 0.1.3 --no-modify-path
 bun install --frozen-lockfile
 
-# 1) 构建 linux/amd64 运行时（约 780 MB 下载；结果写入 public/runtime/）
+# 1) 构建 linux/amd64 运行时（约 800 MB 下载；结果写入 public/runtime/）
 python3 scripts/fetch-runtime.py
 
 # 2) 校验与打包
 acdev check --platform linux
 acdev build            # 产物在 .acde/
 
-# 3) 端到端（可选，需要 Bun 与 x86_64 Linux）
-python3 scripts/e2e-linux.py
+# 3) 端到端（空数据目录；会解包运行时、初始化 DB 并跑完整验收）
+python3 scripts/e2e-linux.py --data /tmp/paperless-e2e --keep
+
+# 4) 断网复验（Linux 命名空间；需要 root）
+unshare -n -- sh -c 'ip link set lo up; python3 scripts/e2e-linux.py --data /tmp/paperless-offline'
 ```
+
+测试 PDF 可用 `python3 scripts/make-test-pdfs.py` 重新生成；脚本会断言 PDF 无文字层。
 
 `public/runtime/` 与 `.cache/` 不入库（体积原因），由脚本从固定 digest 重建；
 GitHub Actions 会缓存镜像层以加速。
@@ -216,3 +241,17 @@ GitHub Actions 会缓存镜像层以加速。
 
 开发过程使用 Trae（模型 DeepSeek-V4.1-Flash）作为编码代理：环境排查、构建脚本、
 Dopame/acdev 集成、端到端验证与文档整理。上游 Paperless-ngx 源码未由 AI 修改。
+
+## 12. Mac 交接与 Windows/WSL2 接手记录
+
+- 远端只有 `main`，没有 `handoff/mac-paperless` 或其他 Mac 分支；`main` 的
+  `7e8b99b` 已包含 Mac 侧的运行时、E2E、语言包路径、Ghostscript 与镜像层修复，
+  本轮全部保留，没有重写应用。
+- 本轮把开发环境迁到 Windows 11 + WSL2 Ubuntu 24.04 x86_64（i7-10700，16 GB，
+  `/dev/kvm` 可用），在 WSL 的 Linux 文件系统 `/root/projects/app-paperless-ibh4`
+  独立开发，未使用 Whisper 仓库。
+- Mac 记录的首个未通过项是“Dopame 实际窗口/安装包实机验证”。本轮已补：
+  linux/amd64 安装包从空数据目录完整 E2E、断网 OCR、损坏任务恢复、中文扫描件、
+  规则预演、acdev dev 窗口层基础检查；Dopame OS 镜像实机测试在镜像下载完成后继续。
+- 本轮新增：`chi_sim` 语言包（固定 commit/SHA）、默认 `eng+chi_sim`、
+  `preview_tag_rule` 只读规则预演、启动页 JS 刷新兜底、创建管理员表单语义标签。

@@ -290,7 +290,7 @@ function baseEnv(): Record<string, string> {
     PAPERLESS_ALLOWED_HOSTS: "acde.local,localhost,127.0.0.1",
     PAPERLESS_CSRF_TRUSTED_ORIGINS: "http://acde.local",
     PAPERLESS_TIME_ZONE: process.env.PAPERLESS_TIME_ZONE || "Asia/Shanghai",
-    PAPERLESS_OCR_LANGUAGE: process.env.PAPERLESS_OCR_LANGUAGE || "eng",
+    PAPERLESS_OCR_LANGUAGE: process.env.PAPERLESS_OCR_LANGUAGE || "eng+chi_sim",
     // 重定位后的 Ghostscript 找不到编译期资源路径，PDF/A 转换不可用；
     // 输出可搜索 PDF（仍是归档文件），OCR/索引不受影响。
     PAPERLESS_OCR_OUTPUT_TYPE: process.env.PAPERLESS_OCR_OUTPUT_TYPE || "pdf",
@@ -357,8 +357,13 @@ function installShims() {
   log("已生成原生工具垫片")
 }
 
-async function runOnce(name: string, args: string[], timeoutMs = 600000): Promise<{ code: number; output: string }> {
-  const env = baseEnv()
+async function runOnce(
+  name: string,
+  args: string[],
+  timeoutMs = 600000,
+  extraEnv: Record<string, string> = {},
+): Promise<{ code: number; output: string }> {
+  const env = { ...baseEnv(), ...extraEnv }
   log(`执行 ${name}: ${args.join(" ")}`)
   return await new Promise((resolve) => {
     const cmd = wrap(pythonBin(), args)
@@ -658,7 +663,8 @@ function statusPage(): Response {
     `<h1>Paperless 文档归档</h1><p>${escapeHtml(state.message)}</p>
      <div class="bar"><i></i></div>
      <p class="muted">首次启动需要解包运行时并初始化数据库，请稍候…</p>
-     <pre>${escapeHtml(logs.slice(-8).join("\n"))}</pre>`,
+     <pre>${escapeHtml(logs.slice(-8).join("\n"))}</pre>
+     <script>setTimeout(function(){location.reload()},2000)</script>`,
     2,
   )
 }
@@ -670,10 +676,10 @@ function setupPage(error = ""): Response {
      <p>这是首次启动。请设置本机管理员账号，之后用该账号登录 Paperless。</p>
      ${error ? `<p style="color:#c62828">${escapeHtml(error)}</p>` : ""}
      <form method="POST" action="/__paperless/setup">
-       <label>用户名</label><input name="username" required autocomplete="username" value="admin">
-       <label>密码（至少 8 位）</label><input name="password" type="password" required minlength="8" autocomplete="new-password">
-       <label>确认密码</label><input name="password2" type="password" required minlength="8" autocomplete="new-password">
-       <label>邮箱（可选）</label><input name="email" type="email" autocomplete="email" placeholder="root@localhost">
+       <label for="setup-username">用户名</label><input id="setup-username" name="username" required autocomplete="username" value="admin">
+       <label for="setup-password">密码（至少 8 位）</label><input id="setup-password" name="password" type="password" required minlength="8" autocomplete="new-password">
+       <label for="setup-password2">确认密码</label><input id="setup-password2" name="password2" type="password" required minlength="8" autocomplete="new-password">
+       <label for="setup-email">邮箱（可选）</label><input id="setup-email" name="email" type="email" autocomplete="email" placeholder="root@localhost">
        <button type="submit">创建并继续</button>
      </form>
      <p class="muted">账号写入应用数据目录，不会写入代码仓库。</p>`,
@@ -775,6 +781,75 @@ const MATCHING_ALGORITHMS: Record<string, number> = {
 
 const INBOX = join(DATA, "inbox")
 
+// 规则预演：直接调用上游 documents.matching.matches，确保与真实自动打标签一致；
+// 只读，不创建标签、不修改任何文档。
+const PREVIEW_PY = String.raw`
+import json, os, re
+from documents.matching import matches, _split_match
+from documents.models import Document, Tag
+from documents.regex import safe_regex_search
+
+algo = int(os.environ["PREVIEW_ALGO"])
+pattern = os.environ["PREVIEW_MATCH"]
+insensitive = os.environ.get("PREVIEW_INSENSITIVE", "1") == "1"
+limit = int(os.environ.get("PREVIEW_LIMIT", "50"))
+tag = Tag(name=os.environ.get("PREVIEW_NAME") or "preview", matching_algorithm=algo,
+          match=pattern, is_insensitive=insensitive)
+flags = re.IGNORECASE if insensitive else 0
+terms = _split_match(tag)
+hits = []
+evaluated = 0
+for doc in Document.objects.all().order_by("-created")[:1000]:
+    evaluated += 1
+    if not matches(tag, doc):
+        continue
+    content = doc.get_effective_content() or ""
+    reason = ""
+    snippet = ""
+    try:
+        if algo == 1:
+            for term in terms:
+                m = re.search(rf"\b{term}\b", content, flags=flags)
+                if m:
+                    reason = m.group(0)
+                    break
+        elif algo == 2:
+            reason = pattern
+        elif algo == 3:
+            m = re.search(rf"\b{re.escape(pattern)}\b", content, flags=flags)
+            if m:
+                reason = m.group(0)
+        elif algo == 4:
+            m = safe_regex_search(pattern, content, flags=flags)
+            if m:
+                reason = m.group(0)
+        elif algo == 5:
+            reason = pattern
+    except Exception:
+        reason = pattern
+    if reason:
+        idx = content.lower().find(reason.lower())
+        if idx < 0:
+            idx = 0
+        snippet = content[max(0, idx - 60): idx + len(reason) + 60]
+    hits.append({
+        "id": doc.id,
+        "title": doc.title,
+        "created": doc.created.isoformat() if doc.created else None,
+        "reason": reason or pattern,
+        "snippet": re.sub(r"\s+", " ", snippet).strip(),
+        "tags": [t.id for t in doc.tags.all()],
+    })
+    if len(hits) >= limit:
+        break
+print("PREVIEW_JSON " + json.dumps({
+    "evaluated": evaluated,
+    "hit_count": len(hits),
+    "truncated": len(hits) >= limit,
+    "hits": hits,
+}, ensure_ascii=False))
+`
+
 const ACTION_SCHEMA = {
   actions: [
     {
@@ -796,6 +871,11 @@ const ACTION_SCHEMA = {
       name: "create_tag_rule",
       description: "创建标签匹配规则（含正文/名称匹配算法）",
       input: { name: "string", match: "string", algorithm: "any|all|exact|regex|fuzzy?", is_insensitive: "boolean?" },
+    },
+    {
+      name: "preview_tag_rule",
+      description: "只读预演：返回现有文档中会被该规则命中哪些、命中原因和正文片段；不创建标签、不修改文档",
+      input: { match: "string", algorithm: "any|all|exact|regex|fuzzy?", is_insensitive: "boolean?", limit: "number?" },
     },
   ],
   auth: "Authorization: Token <Paperless API token>",
@@ -949,6 +1029,40 @@ async function handleAction(req: Request, url: URL): Promise<Response> {
       is_insensitive: payload.is_insensitive !== false,
     })
     return Response.json(res.body, { status: res.status })
+  }
+
+  if (name === "preview_tag_rule") {
+    const match = String(payload.match || "").trim()
+    if (!match) return Response.json({ error: "match 必填" }, { status: 400 })
+    const algorithm = String(payload.algorithm || "any")
+    const algo = MATCHING_ALGORITHMS[algorithm]
+    if (algo === undefined || algo === 0 || algo === 6) {
+      return Response.json({ error: "预演支持 any/all/exact/regex/fuzzy" }, { status: 400 })
+    }
+    const limit = Math.min(200, Math.max(1, Number(payload.limit || 50)))
+    const res = await runOnce(
+      "preview",
+      ["manage.py", "shell", "-c", PREVIEW_PY],
+      180000,
+      {
+        PREVIEW_MATCH: match,
+        PREVIEW_ALGO: String(algo),
+        PREVIEW_INSENSITIVE: payload.is_insensitive === false ? "0" : "1",
+        PREVIEW_LIMIT: String(limit),
+        PREVIEW_NAME: String(payload.name || "预览规则"),
+      },
+    )
+    const line = res.output.split("\n").reverse().find((l) => l.startsWith("PREVIEW_JSON "))
+    if (res.code !== 0 || !line) {
+      return Response.json({ error: "规则预演失败", detail: res.output.slice(-1200) }, { status: 500 })
+    }
+    let result: any
+    try {
+      result = JSON.parse(line.slice("PREVIEW_JSON ".length))
+    } catch {
+      return Response.json({ error: "规则预演输出无法解析" }, { status: 500 })
+    }
+    return Response.json({ ...result, match, algorithm, is_insensitive: payload.is_insensitive !== false, mutated: false })
   }
 
   return Response.json({ error: `未知动作 ${name}` }, { status: 404 })

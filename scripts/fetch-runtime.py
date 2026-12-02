@@ -37,6 +37,14 @@ REDIS_VERSION = "8.0.2"
 REDIS_URL = f"https://download.redis.io/releases/redis-{REDIS_VERSION}.tar.gz"
 REDIS_SHA256 = "e9296b67b54c91befbcca046d67071c780a1f7c9f9e1ae5ed94773c3bb9b542f"
 
+# 中文 OCR 语言包：上游镜像只带 eng/deu/fra/spa/ita/osd，额外补 chi_sim。
+# 固定 tessdata_fast 的 commit 与文件 SHA-256，保证离线安装后中文 OCR 可复现。
+CHI_SIM_COMMIT = "87416418657359cb625c412a48b6e1d6d41c29bd"
+CHI_SIM_URL = (
+    f"https://cdn.jsdelivr.net/gh/tesseract-ocr/tessdata_fast@{CHI_SIM_COMMIT}/chi_sim.traineddata"
+)
+CHI_SIM_SHA256 = "a5fcb6f0db1e1d6d8522f39db4e848f05984669172e584e8d76b6b3141e1f730"
+
 ROOT = Path(__file__).resolve().parent.parent
 CACHE = ROOT / ".cache" / "runtime"
 BLOBS = CACHE / "blobs"
@@ -259,6 +267,31 @@ def install_asgi_server(root: Path) -> dict:
     return installed
 
 
+def install_chi_sim(root: Path) -> dict:
+    """把 chi_sim.traineddata 放进镜像的 tessdata 目录。"""
+    dirs = sorted(root.glob("usr/share/tesseract-ocr/*/tessdata"))
+    plain = root / "usr/share/tessdata"
+    if plain.is_dir():
+        dirs.append(plain)
+    if not dirs:
+        raise SystemExit("找不到 tessdata 目录，无法安装 chi_sim")
+    cached = CACHE / "wheels" / "chi_sim.traineddata"
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    if not cached.exists() or sha256(cached) != f"sha256:{CHI_SIM_SHA256}":
+        log("下载 chi_sim 语言包 …")
+        with http(CHI_SIM_URL) as r, open(cached, "wb") as f:
+            shutil.copyfileobj(r, f, 1 << 20)
+        if sha256(cached) != f"sha256:{CHI_SIM_SHA256}":
+            cached.unlink(missing_ok=True)
+            raise SystemExit("chi_sim 语言包校验失败")
+    for tessdata in dirs:
+        dest = tessdata / "chi_sim.traineddata"
+        shutil.copyfile(cached, dest)
+        os.chmod(dest, 0o644)
+    log(f"语言包：chi_sim → {dirs[0]}")
+    return {"chi_sim": {"sha256": CHI_SIM_SHA256, "commit": CHI_SIM_COMMIT}}
+
+
 # ---- 校验与打包 -----------------------------------------------------------
 
 def sanitize_static(root: Path) -> int:
@@ -331,6 +364,12 @@ def verify_arch(root: Path) -> None:
         log("FAIL 缺少英文 OCR 语言包")
     else:
         log(f"ok   语言包 {eng[0].relative_to(root)}")
+    chi = list(root.glob("usr/share/tesseract-ocr/*/tessdata/chi_sim.traineddata"))
+    if not chi:
+        bad.append("tessdata/chi_sim.traineddata")
+        log("FAIL 缺少中文 OCR 语言包")
+    else:
+        log(f"ok   语言包 {chi[0].relative_to(root)}")
     if bad:
         raise SystemExit("运行时检查失败：" + ", ".join(bad))
 
@@ -388,6 +427,7 @@ def main() -> None:
 
     redis_info = build_redis(ROOTFS)
     asgi_info = install_asgi_server(ROOTFS)
+    tess_info = install_chi_sim(ROOTFS)
     sanitize_static(ROOTFS)
     verify_arch(ROOTFS)
 
@@ -403,6 +443,7 @@ def main() -> None:
         "python": str(py.relative_to(ROOTFS)) if py.exists() else None,
         "redis": redis_info,
         "asgi": asgi_info,
+        "tessdata": tess_info,
         "rootfsBytes": sum(
             f.lstat().st_size for f in ROOTFS.rglob("*") if not f.is_symlink() and f.is_file()
         ),

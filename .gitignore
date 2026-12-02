@@ -5,3 +5,4 @@ public/runtime/
 build/
 *.log
 .e2e-logs/
+__pycache__/
