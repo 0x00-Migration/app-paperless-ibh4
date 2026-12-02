@@ -228,8 +228,10 @@ E2E_RESULT {"document_id": 1, "matched_document_id": 2, "nomatch_document_id": 3
 说明 OCR 与索引链路不依赖外网。
 
 CI：
-- 本轮构建与检查（`50ee706`）：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46799781006
-- 本轮 linux/amd64 端到端（`50ee706`）：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46799780720
+- 本轮构建与检查（`6ccd151`）：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46814136728
+- 本轮 linux/amd64 端到端（`6ccd151`）：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46814136591
+- 上一轮（`50ee706`，中文 OCR / 规则预演）：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46799781006 、
+  https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46799780720
 - Mac 侧历史运行：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46712180574 、
   https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46712180556
 
