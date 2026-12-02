@@ -48,6 +48,8 @@ jobs:
           key: paperless-runtime-3.5.1-amd64-chi-sim
       - name: Build linux/amd64 runtime
         run: python3 scripts/fetch-runtime.py
+      - name: Prepare local frontend modules
+        run: python3 scripts/prepare-static.py
       - run: acdev check --platform linux
       - run: acdev build
       - name: Inspect package

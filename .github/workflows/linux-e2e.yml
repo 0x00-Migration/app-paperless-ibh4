@@ -49,6 +49,9 @@ jobs:
       - name: Build linux/amd64 runtime
         run: python3 scripts/fetch-runtime.py
 
+      - name: Prepare local frontend modules
+        run: python3 scripts/prepare-static.py
+
       - run: acdev check --platform linux
       - run: acdev build
 

@@ -29,7 +29,12 @@ Star Hunter 比赛作品 · 参赛账号 `ibh4` · 应用 ID `paperless` · 目�
 - `scripts/fetch-runtime.py`：可重跑的运行时构建脚本。按 digest 拉取上游镜像层，
   解包 rootfs（处理 whiteout、符号链接、硬链接），编译 Redis，补装中英文 OCR 语言包，
   做 x86_64 与语言包断言，再确定性打包。
-- `acde.config.jsonc`：Dopame 应用清单（`entry` 为 `/`，页面由后端渲染）。
+- `acde.config.jsonc`：Dopame 应用清单（`entry` 为 `bootstrap.html` 引导页）。
+- `bootstrap.html`：静态引导页。启动时轮询就绪状态，就绪后用 `fetch` 取回
+  `/__paperless/ui` 的 Paperless 页面，在同一个 document 内替换 DOM、重新执行脚本，
+  并接管链接点击与表单提交（原因见第 9 节 Dopame 窗口引擎限制）。
+- `scripts/prepare-static.py`：把上游 Angular 前端（en-US、zh-CN）复制进
+  `public/static/frontend/`，让 Dopame 窗口引擎把它们当作本地 ES 模块执行。
 - `scripts/e2e-linux.py`：linux/amd64 端到端验收。
 
 所有路径适配都通过环境变量完成（`PYTHONHOME`、`PAPERLESS_STATICDIR`、`TESSDATA_PREFIX`、
@@ -53,8 +58,31 @@ Star Hunter 比赛作品 · 参赛账号 `ibh4` · 应用 ID `paperless` · 目�
   绑定到 PDF/A 转换；Ghostscript PDF/A 在本运行时也可用（构建探针实测 rc=0）。
 - **规则预演（新增）**：`preview_tag_rule` 动作直接调用上游 `documents.matching.matches`，
   在现有文档上只读预览新规则会命中哪些文档、命中词和正文片段；不创建标签、不修改文档。
-- **首次启动体验**：启动页同时使用 `<meta refresh>` 和 JS 定时刷新兜底；创建管理员表单的
-  每个输入框都有 `label for`，便于窗口层和辅助技术按名称定位。
+- **首次启动体验**：启动页用 fetch 轮询 `/__paperless/status`，不整页刷新；
+  自动在 `解包运行时 → 迁移 → 索引 → Redis/Web/worker` 各阶段更新进度与日志。
+  创建管理员表单的每个输入框都有 `label for`，便于窗口层和辅助技术按名称定位。
+
+### 2.1 Dopame 窗口引擎适配（实机发现）
+
+在 Dopame OS 7.3.5 上实测到三条硬限制，直接在窗口里加载 Django 页面会失败：
+
+1. **不支持 iframe**：`srcdoc` iframe 也不会产生子 frame（`window.frames` 为 0）。
+2. **任何顶层导航都会重建窗口**：实测 `location.href='/'`（即使目标就是当前地址）
+   会触发 `windowclose` + `windowopen`，运行时会停掉再拉起 Bun 后端；
+   新窗口在重启间隙加载就会停在“后端服务不可用”。
+3. **ES 模块必须是应用包内的本地文件**：从 `http(s)` 加载的 module script
+   报 `libacde: module ... is not a local file`，Paperless 的 Angular 前端因此无法启动。
+
+对应处理：
+
+- 窗口入口改为静态 `bootstrap.html`，首屏不依赖后端；轮询 `/__paperless/status`。
+- 就绪后用 `fetch('/__paperless/ui')` 取回 Paperless 页面的 HTML，在同一个
+  document 内替换 DOM 并重新执行脚本；不产生任何顶层导航。
+- `scripts/prepare-static.py` 在打包前把上游 `frontend/en-US`、`frontend/zh-CN`
+  复制到 `public/static/frontend/`，这些 URL 由运行时直接命中包内文件，
+  满足“本地 ES 模块”限制，Angular 前端可正常启动。
+- 引导页接管站内链接点击与表单提交：登录、注销等请求改为同源 fetch，
+  返回的 HTML 同样在文档内渲染；Paperless 主体使用前端路由，不受影响。
 
 ## 3. 随包服务与通信方式
 
@@ -146,19 +174,32 @@ acdev 0.1.3 的清单 schema **没有** `actions`/`acde:actions` 字段（已核
 ## 8. 实测记录
 
 | 项目 | 结果 |
-| 项目 | 结果 |
 | --- | --- |
 | 构建（Windows 11 + WSL2 Ubuntu 24.04 x86_64，本机） | 通过；`acdev check --platform linux` / `acdev build` 成功 |
 | linux/amd64 端到端（空数据目录 + 安装包） | **通过**（Windows/WSL2 本机，提交见第 12 节） |
-| 安装包大小 | `.acde` **1020 MB**；运行时 `rootfs.tar.gz` 1020 MB |
-| 首次启动用时（空数据目录） | **45–47 秒**（runtime 16.8s / Redis 17.0s / migrate 27.4s / index 31.6s / web 39.9s / worker 45.0s；重复运行 46–47s） |
-| 单页 OCR 耗时 | **6.1 秒**（第一份英文），第二份 6.1 秒；中文件 6.1 秒 |
+| Dopame OS 7.3.5 实机（QEMU/KVM） | 安装包可见、可启动；四项核心验收全部通过（见下表） |
+| 安装包大小 | `.acde` **1.1 GB**（含本地前端 en-US/zh-CN 约 30 MB）；运行时 `rootfs.tar.gz` 1020 MB |
+| 首次启动用时（空数据目录） | WSL2 **45–47 秒**；Dopame VM 首次 **49 秒**，运行时已解包后 **23–24 秒** |
+| 单页 OCR 耗时 | **6.1 秒**（英文扫描件）；中文件 6.1 秒 |
 | 内存 | 单页 OCR 期间随包子进程 RSS 峰值 **720 MB**，加 Bun 后端约 770 MB |
 | 断网 OCR | 在 `unshare -n` 空网络命名空间内跑完整 E2E：**通过**（启动 46.0s，OCR 6.1s） |
 | 损坏文件恢复 | 损坏 PDF 任务 `failure` 后，后续正常 PDF 继续处理并搜到 ✓ |
 | 中文扫描件 | `会议纪要`、`归档编号 A123` 识别正确，搜索“归档”命中该文档；标题行误识为 `Ata Aid` |
-| acdev 窗口层（WSLg） | 启动进度页、创建管理员页正常渲染；输入框均有可访问名称。headless 下按钮默认提交未触发，用同源请求完成创建，需 Dopame 实机复核 |
+| Dopame 窗口引擎 | 不支持 iframe；顶层导航会重建窗口并重启后端；ES 模块仅限包内本地文件（详见 2.1） |
+| 规则预演 | Docker/WSL2 E2E 与 Dopame 实机均验证只读、`mutated:false` |
 | Mac 交接 | 远端没有 `handoff/mac-paperless` 分支；`main` 已包含 Mac 侧全部提交，本轮全部沿用 |
+
+Dopame OS 7.3.5 实机（QEMU + KVM，Dopame 官方镜像，干净用户 `tester`）四项验收：
+
+| 验收 | 实机结果 |
+| --- | --- |
+| ① 管理员登录 | 创建管理员后 `needsSetup:false`；重启后 `COUNT 1`，登录返回 302，仪表盘正常显示 |
+| ② 扫描件 OCR 与搜索 | 上传 `scan-001.pdf`，OCR 正文识别出 `ORCHID LANTERN`，搜索 `LANTERN` 命中该文档 |
+| ③ 元数据 | 标签、通讯方、文档类型写入后读回一致（`tags=[1] corr=1 type=1`），应用重开后保持 |
+| ④ 规则自动打标签 | 规则标签（任意单词 `LANTERN`）自动贴到命中件（`tags=[2]`）；中文对照件 `tags=[]` |
+
+窗口界面验证：创建管理员页 → 登录页 → Paperless 仪表盘均在同一个 Dopame 窗口内渲染，
+没有窗口重建或“后端服务不可用”。
 
 E2E 实测输出（`scripts/e2e-linux.py`，Windows 11 + WSL2 Ubuntu 24.04 x86_64，本机安装包）：
 
@@ -186,18 +227,27 @@ E2E_RESULT {"document_id": 1, "matched_document_id": 2, "nomatch_document_id": 3
 同一安装在 `unshare -n` 隔离网络中复跑：`OFFLINE_EXIT=0`，启动 46.0s，OCR 6.1s，
 说明 OCR 与索引链路不依赖外网。
 
-CI（Mac 侧历史运行）：
-- 构建与检查：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46712180574
-- linux/amd64 端到端：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46712180556
+CI：
+- 本轮构建与检查（`50ee706`）：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46799781006
+- 本轮 linux/amd64 端到端（`50ee706`）：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46799780720
+- Mac 侧历史运行：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46712180574 、
+  https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46712180556
 
 ## 9. 已知限制与未验证事项
 
-- **Dopame OS 实机安装仍在验证**：Windows 11 + WSL2 已具备 `/dev/kvm`，QEMU 与 UEFI
-  固件已安装，`acdev vm fetch` 正在下载 Dopame OS x86_64 镜像；镜像较大，下载完成前
-  不以“已实机通过”表述。当前证据是安装包在 WSL2 的 linux/amd64 上从空数据目录完整跑通。
+- **Dopame 窗口引擎约束**：不支持 iframe；任何顶层导航都会重建窗口并重启后端；
+  ES 模块只能来自应用包内的本地文件。本应用用静态引导页 + 文档内渲染 + 本地前端模块
+  绕开（见 2.1），但代价是：
+  - 页面 URL 始终是应用根地址，浏览器式前进/后退不可用；
+  - 站内链接与表单由引导页接管（fetch 后原地渲染），外部链接仍会触发顶层导航；
+  - `window.open`/下载类链接可能触发新窗口或导航，未专门适配；
+  - 打印、右键菜单等浏览器功能未验证。
+- **前端资源随包**：为满足本地模块限制，`public/static/frontend/` 内置 en-US 与 zh-CN
+  两套 Angular 前端（约 30 MB）；其他语言的界面资源会回退到后端 HTTP 加载并因模块限制
+  无法启动，需要时可在 `scripts/prepare-static.py` 增加语言目录。
 - **acdev dev 窗口层只做了基础验证**：WSLg 下启动页、创建管理员页正常渲染，输入框
-  可按“用户名/密码/邮箱”定位；headless 会话中按钮点击和回车没有触发表单默认提交，
-  本轮改用同源请求完成创建。Dopame 实机/VM 中需再点一次真实按钮确认。
+  可按“用户名/密码/邮箱”定位；headless 会话中按钮点击和回车没有触发表单默认提交。
+  Dopame 实机中同样的按钮点击已通过 QMP 指针事件验证。
 - **中文 OCR 质量有限**：`chi_sim` 对自造 Noto 字体扫描页能识别“会议纪要/归档编号”，
   但会把标题行误识为 `Ata id`，部分词有错字；中文只作为附加记录，不纳入四项核心验收。
 - OCR 语言默认 `eng+chi_sim`；其他语言需在 `PAPERLESS_OCR_LANGUAGE` 指定并另带语言包。
@@ -206,8 +256,8 @@ CI（Mac 侧历史运行）：
 - 未验收多用户、邮件收取、AI 向量检索等上游可选功能。
 - acdev 0.1.3 无 actions schema，平台级动作调用通路未验证（见第 7 节）；
   actions 与规则预演已在真实登录会话下按同源 HTTP 接口逐项验证。
-- 未在 Dopame 实机上验证窗口尺寸/多窗口/关窗重启；`SIGTERM` 子进程收尾与
-  重启持久化已在 linux/amd64 E2E 中验证。
+- Dopame 实机未验证多窗口、窗口尺寸调整与打印；`SIGTERM` 子进程收尾与
+  重启持久化已在 linux/amd64 E2E 与 Dopame VM 中验证。
 
 ## 10. 构建与复现
 
@@ -221,21 +271,24 @@ bun install --frozen-lockfile
 # 1) 构建 linux/amd64 运行时（约 800 MB 下载；结果写入 public/runtime/）
 python3 scripts/fetch-runtime.py
 
-# 2) 校验与打包
+# 2) 复制本地前端模块（Dopame 窗口引擎要求 ES 模块来自包内）
+python3 scripts/prepare-static.py
+
+# 3) 校验与打包
 acdev check --platform linux
 acdev build            # 产物在 .acde/
 
-# 3) 端到端（空数据目录；会解包运行时、初始化 DB 并跑完整验收）
+# 4) 端到端（空数据目录；会解包运行时、初始化 DB 并跑完整验收）
 python3 scripts/e2e-linux.py --data /tmp/paperless-e2e --keep
 
-# 4) 断网复验（Linux 命名空间；需要 root）
+# 5) 断网复验（Linux 命名空间；需要 root）
 unshare -n -- sh -c 'ip link set lo up; python3 scripts/e2e-linux.py --data /tmp/paperless-offline'
 ```
 
 测试 PDF 可用 `python3 scripts/make-test-pdfs.py` 重新生成；脚本会断言 PDF 无文字层。
 
-`public/runtime/` 与 `.cache/` 不入库（体积原因），由脚本从固定 digest 重建；
-GitHub Actions 会缓存镜像层以加速。
+`public/runtime/`、`public/static/` 与 `.cache/` 不入库（体积原因），
+由上述脚本从固定 digest 重建；GitHub Actions 会缓存镜像层以加速。
 
 ## 11. AI 工具
 
@@ -255,3 +308,14 @@ Dopame/acdev 集成、端到端验证与文档整理。上游 Paperless-ngx 源�
   规则预演、acdev dev 窗口层基础检查；Dopame OS 镜像实机测试在镜像下载完成后继续。
 - 本轮新增：`chi_sim` 语言包（固定 commit/SHA）、默认 `eng+chi_sim`、
   `preview_tag_rule` 只读规则预演、启动页 JS 刷新兜底、创建管理员表单语义标签。
+- Dopame OS 实机：用 `acdev vm fetch` 安装官方 x86_64 镜像（QEMU/KVM），
+  provision 后把安装包放进 `~tester/.local/share/acde/packages/paperless`，应用出现在应用列表并启动。
+- 实机首个阻塞：启动页每 2 秒整页刷新，Dopame 桌面管理器判定窗口未就绪，
+  每 2.1 秒 SIGTERM 重启应用，运行时始终解包失败（`tar` 退出码 -1）。
+  改为 fetch 轮询后运行时成功解包 3.0 GB，启动完成；随后发现顶层导航同样会重建窗口，
+  且窗口引擎不支持 iframe、ES 模块必须是包内本地文件。
+- 最终方案：静态 `bootstrap.html` + 文档内渲染 Paperless HTML + 本地 Angular 前端模块
+  （`scripts/prepare-static.py`）；登录表单按真实地址提交并原地渲染，不再触发窗口重建。
+- 实机实测：创建管理员 → 登录 → 仪表盘在同一窗口完成；`scan-001.pdf` OCR 后
+  搜索 `LANTERN` 命中；元数据、自动规则（命中件贴标签、中文对照件不贴）均通过；
+  运行时已解包后重启启动用时 23–24 秒。

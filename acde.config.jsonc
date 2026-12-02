@@ -1,12 +1,15 @@
 {
   "$schema": "./acde.config.schema.json",
-  // Paperless 文档归档：窗口页面全部由 Bun 后端渲染（entry "/"），
-  // 后端再把同源请求转发给随包的 Linux x86_64 Django 服务。
+  // Paperless 文档归档：窗口先加载静态引导页 bootstrap.html（由运行时直接提供，
+  // 不依赖后端），引导页轮询 /__paperless/status，就绪后用 fetch 取回
+  // /__paperless/ui 的 Paperless 页面，在同一个 document 内替换 DOM 并重跑脚本。
+  // Dopame OS 的窗口引擎不支持 iframe，且任何顶层跳转都会重建窗口并重启后端，
+  // 因此这是唯一能稳定承载 Django 页面与 Angular 前端的路径。
   "type": "app",
   "id": "paperless",
   "label": "Paperless 文档归档",
-  "icon": "icon.svg",
-  "entry": "/",
+  "icon": "accessories-text-editor",
+  "entry": "bootstrap.html",
   "size": [1440, 900],
   "heapMb": 1024,
   "capabilities": {},

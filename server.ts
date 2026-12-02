@@ -660,12 +660,29 @@ function statusPage(): Response {
   }
   return page(
     "正在启动",
-    `<h1>Paperless 文档归档</h1><p>${escapeHtml(state.message)}</p>
+    `<h1>Paperless 文档归档</h1><p id="boot-msg">${escapeHtml(state.message)}</p>
      <div class="bar"><i></i></div>
      <p class="muted">首次启动需要解包运行时并初始化数据库，请稍候…</p>
-     <pre>${escapeHtml(logs.slice(-8).join("\n"))}</pre>
-     <script>setTimeout(function(){location.reload()},2000)</script>`,
-    2,
+     <pre id="boot-log">${escapeHtml(logs.slice(-8).join("\n"))}</pre>
+     <script>
+     (function () {
+       var msg = document.getElementById('boot-msg');
+       var log = document.getElementById('boot-log');
+       function tick() {
+         fetch('/__paperless/status', { cache: 'no-store' })
+           .then(function (r) { return r.json() })
+           .then(function (s) {
+             if (s.phase === 'ready') { location.href = '/'; return }
+             if (s.phase === 'error') { location.reload(); return }
+             if (msg) msg.textContent = s.message || '';
+             if (log && s.logs) log.textContent = s.logs.slice(-8).join('\\n');
+             setTimeout(tick, 1500);
+           })
+           .catch(function () { setTimeout(tick, 2000) });
+       }
+       setTimeout(tick, 1200);
+     })();
+     </script>`,
   )
 }
 
@@ -1087,6 +1104,18 @@ async function handle(req: Request, server?: any): Promise<Response | undefined>
       ),
       logs: logs.slice(-60),
     })
+  }
+
+  // 引导页在文档内渲染 Paperless 首页：Dopame OS 的窗口不支持 iframe，
+  // 任何顶层跳转又会重建窗口并重启后端，因此由页面 fetch 本端点拿到 HTML，
+  // 在同一个 document 里替换内容（见 bootstrap.html）。
+  if (url.pathname === "/__paperless/ui") {
+    if (state.phase !== "ready" && state.phase !== "degraded") {
+      return new Response("服务尚未就绪", { status: 503, headers: { "content-type": "text/plain; charset=utf-8" } })
+    }
+    const u = new URL(req.url)
+    u.pathname = "/"
+    return await proxy(req, u)
   }
 
   if (url.pathname === "/__paperless/setup") {

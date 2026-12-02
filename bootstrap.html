@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Paperless 文档归档</title>
+    <style>
+      :root { color-scheme: light dark }
+      * { box-sizing: border-box }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font: 15px/1.6 system-ui, -apple-system, "Segoe UI", "Noto Sans SC", sans-serif;
+        color: #1f1d26;
+        background: #f6f5fa;
+      }
+      .card {
+        width: min(640px, calc(100vw - 48px));
+        padding: 32px 36px;
+        background: #fff;
+        border: 1px solid rgba(31, 29, 38, 0.08);
+        border-radius: 18px;
+        box-shadow: 0 18px 48px rgba(31, 29, 38, 0.08);
+      }
+      h1 { margin: 0 0 6px; font-size: 22px; font-weight: 650 }
+      .sub { margin: 0 0 18px; color: #5f5b70 }
+      .bar {
+        height: 4px;
+        margin: 0 0 14px;
+        border-radius: 999px;
+        background: linear-gradient(90deg, #6d5cf5, #b45cf0);
+        background-size: 40% 100%;
+        background-repeat: no-repeat;
+        animation: slide 1.4s ease-in-out infinite;
+      }
+      @keyframes slide {
+        0% { background-position: -40% 0 }
+        100% { background-position: 140% 0 }
+      }
+      #msg { margin: 0 0 12px; color: #4a4658 }
+      pre {
+        margin: 0;
+        padding: 12px 14px;
+        max-height: 220px;
+        overflow: auto;
+        font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        color: #47424f;
+        background: #f4f3f8;
+        border-radius: 10px;
+        white-space: pre-wrap;
+        word-break: break-all;
+      }
+      .error { color: #b42318 }
+      button {
+        margin-top: 14px;
+        padding: 9px 18px;
+        font: inherit;
+        color: #fff;
+        background: #6d5cf5;
+        border: 0;
+        border-radius: 10px;
+        cursor: pointer;
+      }
+      @media (prefers-color-scheme: dark) {
+        body { color: #ece9f5; background: #1f1d26 }
+        .card { background: #282530; border-color: rgba(236, 233, 245, 0.08); box-shadow: none }
+        .sub, #msg { color: #b6b0c6 }
+        pre { color: #cfc9dd; background: #211e28 }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h1>Paperless 文档归档</h1>
+      <p class="sub">启动文档服务</p>
+      <div class="bar" id="bar"></div>
+      <p id="msg">正在连接后端服务，请稍候……</p>
+      <pre id="log"></pre>
+      <button id="retry" type="button" hidden>重试</button>
+    </div>
+    <script>
+      (function () {
+        // Dopame OS 的窗口不支持 iframe，且任何顶层跳转都会重建窗口并重启后端。
+        // 因此 Paperless 的页面在这里用 fetch 取回 HTML，在同一个 document 内
+        // 替换 DOM 并重新执行脚本；链接与表单也在这里拦截，避免顶层导航。
+        var msg = document.getElementById('msg')
+        var log = document.getElementById('log')
+        var bar = document.getElementById('bar')
+        var retry = document.getElementById('retry')
+        var started = Date.now()
+        var failures = 0
+        var ready = false
+        var loading = false
+        var currentUrl = location.href
+
+        function showError(text) {
+          ready = false
+          loading = false
+          if (bar) bar.hidden = true
+          if (msg) {
+            msg.className = 'error'
+            msg.textContent = text
+          }
+          if (retry) retry.hidden = false
+        }
+
+        retry.addEventListener('click', function () {
+          location.reload()
+        })
+
+        function runScripts() {
+          var scripts = document.querySelectorAll('script')
+          for (var i = 0; i < scripts.length; i++) {
+            var old = scripts[i]
+            var s = document.createElement('script')
+            for (var j = 0; j < old.attributes.length; j++) {
+              s.setAttribute(old.attributes[j].name, old.attributes[j].value)
+            }
+            s.textContent = old.textContent
+            old.parentNode.replaceChild(s, old)
+          }
+        }
+
+        function renderHTML(html, sourceUrl) {
+          if (sourceUrl) currentUrl = sourceUrl
+          var doc = new DOMParser().parseFromString(html, 'text/html')
+          // 用 <base> 记录这段 HTML 的真实地址：窗口地址始终是引导页的 "/"，
+          // 否则相对链接和没有 action 的表单（比如登录）会提交到错误的位置。
+          var base = doc.createElement('base')
+          base.href = currentUrl
+          if (doc.head) doc.head.insertBefore(base, doc.head.firstChild)
+          document.documentElement.innerHTML = doc.documentElement.innerHTML
+          runScripts()
+        }
+
+        function loadApp() {
+          if (loading) return
+          loading = true
+          fetch('/__paperless/ui', { credentials: 'same-origin', cache: 'no-store' })
+            .then(function (r) {
+              if (!r.ok) throw new Error('HTTP ' + r.status)
+              return r.text().then(function (html) {
+                return { html: html, url: r.url }
+              })
+            })
+            .then(function (res) {
+              ready = true
+              loading = false
+              renderHTML(res.html, res.url)
+            })
+            .catch(function (err) {
+              // 后端可能正好在重启，退回轮询，稍后重试
+              loading = false
+              ready = false
+              failures += 1
+              if (msg) msg.textContent = '正在加载文档界面（第 ' + failures + ' 次尝试）……'
+              setTimeout(tick, 1200)
+            })
+        }
+
+        function navigate(url) {
+          fetch(url, { credentials: 'same-origin', cache: 'no-store' })
+            .then(function (r) {
+              var ct = r.headers.get('content-type') || ''
+              if (ct.indexOf('text/html') >= 0) {
+                var finalUrl = r.url || url
+                return r.text().then(function (html) {
+                  if (html && html.length > 0) renderHTML(html, finalUrl)
+                  else location.href = url
+                })
+              }
+              location.href = url
+            })
+            .catch(function () {
+              location.href = url
+            })
+        }
+
+        // 拦截站内链接（Paperless 主体是 React 路由，不经过这里）
+        document.addEventListener('click', function (e) {
+          if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+          var a = e.target && e.target.closest ? e.target.closest('a[href]') : null
+          if (!a) return
+          if (a.target && a.target !== '_self') return
+          if (a.hasAttribute('download')) return
+          var href = a.getAttribute('href')
+          if (!href || href.charAt(0) === '#' || href.indexOf('javascript:') === 0) return
+          var u
+          try {
+            u = new URL(a.getAttribute('href'), currentUrl)
+          } catch (err) {
+            return
+          }
+          if (u.origin !== location.origin) return
+          if (u.pathname.indexOf('/__paperless/') === 0) return
+          e.preventDefault()
+          navigate(u.href)
+        })
+
+        // 拦截表单提交（登录、注销等）
+        document.addEventListener('submit', function (e) {
+          var form = e.target
+          if (!form || form.tagName !== 'FORM') return
+          var method = (form.getAttribute('method') || 'GET').toUpperCase()
+          // 登录表单没有 action：提交到渲染出这段 HTML 的真实地址，
+          // 而不是窗口地址 "/"（引导页自身）。
+          var action = form.getAttribute('action') || currentUrl
+          var u
+          try {
+            u = new URL(action, currentUrl)
+          } catch (err) {
+            return
+          }
+          if (u.origin !== location.origin) return
+          e.preventDefault()
+          var opts = { method: method, credentials: 'same-origin', cache: 'no-store' }
+          if (method === 'POST') opts.body = new FormData(form)
+          fetch(u.href, opts)
+            .then(function (r) {
+              if (r.redirected) return loadApp()
+              var ct = r.headers.get('content-type') || ''
+              if (ct.indexOf('text/html') >= 0) {
+                var finalUrl = r.url || u.href
+                return r.text().then(function (html) {
+                  if (html && html.length > 0) renderHTML(html, finalUrl)
+                  else loadApp()
+                })
+              }
+              loadApp()
+            })
+            .catch(function () {
+              loadApp()
+            })
+        })
+
+        function tick() {
+          if (ready || loading) return
+          fetch('/__paperless/status', { cache: 'no-store' })
+            .then(function (r) {
+              if (!r.ok) throw new Error('HTTP ' + r.status)
+              return r.json()
+            })
+            .then(function (s) {
+              failures = 0
+              if (s.phase === 'ready' || s.phase === 'degraded') {
+                loadApp()
+                return
+              }
+              if (s.phase === 'error') {
+                showError('启动失败：' + (s.error || s.message || '请查看应用日志'))
+                if (s.logs && log) log.textContent = s.logs.slice(-10).join('\n')
+                return
+              }
+              if (msg) msg.textContent = s.message || '正在启动服务……'
+              if (s.logs && log) log.textContent = s.logs.slice(-8).join('\n')
+              setTimeout(tick, 1200)
+            })
+            .catch(function () {
+              failures += 1
+              if (msg) msg.textContent = '正在等待后端服务启动（第 ' + failures + ' 次尝试）……'
+              if (Date.now() - started > 240000) {
+                showError('后端服务在 4 分钟内没有响应，请查看应用日志后重试。')
+                return
+              }
+              setTimeout(tick, 1000)
+            })
+        }
+
+        setTimeout(tick, 300)
+      })()
+    </script>
+  </body>
+</html>

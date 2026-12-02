@@ -2,6 +2,8 @@ node_modules/
 .acde/
 .cache/
 public/runtime/
+# 打包前由 scripts/prepare-static.py 从运行时复制（Dopame 只允许本地 ES 模块）
+public/static/
 build/
 *.log
 .e2e-logs/
