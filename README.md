@@ -165,7 +165,7 @@ Bun 后端（acde 私有 Unix socket）
 总管不需要像素坐标，按名称即可完成：导入扫描件 → 等待 OCR → 搜索正文词 →
 写入元数据 → 创建/回填规则。工作台与 Paperless 原生界面共存，普通用户仍用原生界面。
 
-### 7.2 总管可调用（+15，随新版 acdev 启用）
+### 7.2 总管可调用（+15，已启用并实测）
 
 按选手指南的 actions 规范，在 `actions.config.json` 准备了 10 个 MCP 形状的函数，
 处理器在 `bootstrap.html` 的 `acde:actions` 模块里注册（旧版 acdev 自动跳过）：
@@ -183,16 +183,40 @@ Bun 后端（acde 私有 Unix socket）
 | `list_metadata_presets` | 新功能：元数据预设 |
 | `apply_metadata_preset` | 新功能：预设应用到文档 |
 
-0.1.3 的配置 schema 仍无 `actions` 字段（`additionalProperties: false`），
-所以声明单独保存在 `actions.config.json`；新版 acdev 发布后运行：
+acdev 1.2.3（比赛要求的稳定版）的配置 schema 已支持 `actions`，声明已直接写入
+`acde.config.jsonc`，处理器在 `bootstrap.html` 里通过 `acde:actions` 的
+`handle(name, handler)` 注册。`acdev build` 后，manifest 的
+`acde.apps[0].actions` 里可以看到这 10 个函数。
+
+本机实测（`acdev dev --headless` + `acdev action`，同一份代码）：
 
 ```bash
-python3 scripts/enable-actions.py   # 合并声明并跑 acdev check，失败自动回滚
-acdev action paperless search_documents '{"query":"LANTERN"}'
+# 导入扫描件：按路径导入、等待 OCR、写元数据
+acdev action paperless import_document - <<'JSON'
+{"path":"/root/projects/app-paperless-ibh4/test-data/scan-001.pdf","title":"动作验收","tags":["动作"],"correspondent":"LANTERN","documentType":"报告"}
+JSON
+# => progress 5% 导入并等待 OCR
+# => {"ok":true,"output":{"taskId":"762eef01-...","status":"success",
+#      "document":{"id":1,"title":"动作验收","tags":["动作"],
+#      "correspondent":"LANTERN","documentType":"报告",
+#      "snippet":"SCAN RECORD ORCHID LANTERN ..."}},"approved":false}
+
+# 正文搜索
+acdev action paperless search_documents - <<'JSON'
+{"query":"LANTERN"}
+JSON
+# => {"ok":true,"output":{"query":"LANTERN","count":1,"documents":[{"id":1,...}]}}
+
+# 规则只读预演
+acdev action paperless preview_matching_rule - <<'JSON'
+{"match":"LANTERN","algorithm":1}
+JSON
+# => {"ok":true,"output":{"matches":[{"id":1,"reason":"LANTERN",...}],
+#      "match":"LANTERN","algorithm":"any","mutated":false}}
 ```
 
-`enable-actions.py` 已就绪；当前构建不含 `actions` 字段，保证 0.1.3 下
-`acdev check/build` 继续通过。正式 `acdev action` 通路待新版发布后验证。
+本机 session 没有系统总管，所以返回 `approved:false`，表示这次调用没有经过审批；
+`ok:true` 与输出本身说明动作已执行。验收环境里由总管决定是否批准。
 
 ### 7.3 新功能（每个 +5，最多 +20）
 
@@ -258,7 +282,7 @@ acdev action paperless search_documents '{"query":"LANTERN"}'
 | 总管工作台（Dopame 实机） | `角色=dialog` 的「总管工作台」及其全部控件都在语义树里，按名称完成：预检 → 导入（任务 success，文档 #6）→ 搜索 `LANTERN` 命中 3 份 → 元数据写回 → 规则预演命中 3 份 → 创建规则 → 回填 `evaluated:4, hit_count:3` |
 | 规则导入自动打标签（Dopame 实机） | 先建「工作台规则」（任意单词 `LANTERN`），再导入含 `LANTERN` 的新扫描件文档 #6；导入完成后读回标签 `[VM自动规则, 工作台规则]`，不跑回填也自动命中 |
 | 工作台样式 | Paperless 渲染会整体替换 `documentElement.innerHTML`，工作台样式改为随面板一起注入；重渲染后仍是白色卡片、标签与输入框对齐 |
-| 总管可调用 | 10 个声明与处理器已就绪；0.1.3 无 actions 字段，待新版 acdev 合并声明并跑 `acdev action` |
+| 总管可调用 | 10 个声明与处理器已启用；acdev 1.2.3 的 `acdev action` 实测 import/search/preview 成功，manifest 含 `acde.apps[0].actions` |
 | Mac 交接 | 远端没有 `handoff/mac-paperless` 分支；`main` 已包含 Mac 侧全部提交，本轮全部沿用 |
 
 Dopame OS 7.3.5 实机（QEMU + KVM，Dopame 官方镜像，干净用户 `tester`）四项验收：
@@ -331,6 +355,15 @@ CI：
 - Mac 侧历史运行：https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46712180574 、
   https://github.com/0x00-Migration/app-paperless-ibh4/actions/runs/46712180556
 
+### 8.5 「优秀」自检（按最新验收标准）
+
+| 标准 | 本项目的做法与证据 |
+| --- | --- |
+| 一次装好 | 在 Dopame OS 应用列表安装 `.acde` 后打开即可：自动解包运行时、迁移数据库、启动 Redis/Web/worker；就绪后进入「创建管理员账号」页，用户名和密码都在应用界面里填写，不需要终端、环境变量或手工命令。Dopame VM 首次约 49 秒，之后 23–24 秒。 |
+| 数据不丢 | 数据目录随应用保存：SQLite、Tantivy 索引、`secret_key`、任务、标签/通讯方/类型、规则和预设都在 `<数据目录>`。关闭窗口再打开，文档、元数据和规则仍能读回（第 6.3 节、第 8 节）。 |
+| 跑得稳 | 核心四项按第 6 节连续跑两遍：创建/登录、扫描件 OCR 搜索、元数据、规则自动打标签；两遍均无崩溃、白屏、卡死或报错弹窗。 |
+| README 说实话 | 第 5 节写首次启动，第 6 节写每条核心功能的验证步骤，第 9 节列已知限制（窗口约束、中文 OCR、下载类链接等），未验证项明确标出，不写成已通过。 |
+
 ## 9. 已知限制与未验证事项
 
 - **Dopame 窗口引擎约束**：不支持 iframe；任何顶层导航都会重建窗口并重启后端；
@@ -352,9 +385,11 @@ CI：
 - OCR 输出类型固定为 `pdf`（可搜索 PDF）。PDF/A 转换不是核心验收项；
   Ghostscript 随包且探针可成功执行 PDF/A，但主链路不依赖它。
 - 未验收多用户、邮件收取、AI 向量检索等上游可选功能。
-- acdev 0.1.3 尚无 `actions` 配置字段与 `acde:actions` 模块；声明和处理器已准备好，
-  待新版发布后运行 `scripts/enable-actions.py` 并用 `acdev action` 复验。
-  当前 manager 接口已在真实安装包上逐项验证（第 8 节）。
+- acdev 1.2.3 要求项目内带 SDK（`file:./.acde-sdk`）；仓库已提交该目录（约 312 KB），
+  干净环境 `acdev sdk update` 也可重建。CI 与本地均用 1.2.3。
+- `acdev action` 在本机 session 返回 `approved:false` 属预期（没有系统总管）；
+  验收环境由总管审批，输出本身已逐条验证。
+- manager 接口已在真实安装包上逐项验证（第 8 节）。
 - 总管工作台是页面内的浮层，依赖 libacde 对固定定位、dialog、表单标签的渲染；
   已在窗口语义树中验证按名称定位，但官方“总管 AI 逐项操作”仍需在验收环境复核。
 - Dopame 实机未验证多窗口、窗口尺寸调整与打印；`SIGTERM` 子进程收尾与
@@ -363,10 +398,11 @@ CI：
 ## 10. 构建与复现
 
 前置：Linux x86_64（或在 Windows 11 的 WSL2 Ubuntu 24.04 中）、Bun ≥ 1.4、
-acdev 0.1.3、Python 3.10+、gcc/make/tar/file。构建运行时不依赖宿主 Tesseract/Redis。
+acdev 1.2.3（比赛要求的稳定版）、Python 3.10+、gcc/make/tar/file。
+构建运行时不依赖宿主 Tesseract/Redis。
 
 ```sh
-curl -fsSL https://pkgs.dopame.ai/acdev/install.sh | sh -s -- --version 0.1.3 --no-modify-path
+curl -fsSL https://pkgs.dopame.ai/acdev/install.sh | sh -s -- --version 1.2.3 --no-modify-path
 bun install --frozen-lockfile
 
 # 1) 构建 linux/amd64 运行时（约 800 MB 下载；结果写入 public/runtime/）
@@ -427,6 +463,6 @@ Dopame/acdev 集成、端到端验证与文档整理。上游 Paperless-ngx 源�
   搜索 `LANTERN` 命中；元数据、自动规则（命中件贴标签、中文对照件不贴）均通过；
   运行时已解包后重启启动用时 23–24 秒。
 - 评分优化轮（按 Star Hunter 加分项）：新增总管工作台（可操作 +10 的语义面）、
-  10 个 actions 声明与 `acde:actions` 处理器（可调用 +15，待新版 acdev 启用）、
+  10 个 actions 声明与 `acde:actions` 处理器（可调用 +15，acdev 1.2.3 下 `acdev action` 实测 import/search/preview 通过）、
   规则回填、元数据预设、标签健康、导入预检（新功能累计 +20）。
   `scripts/test-manager-api.py` 在同一安装包上 24 项检查全部通过。

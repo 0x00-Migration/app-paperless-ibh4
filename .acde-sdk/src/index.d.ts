@@ -1,0 +1,11 @@
+/// <reference path="./modules/modules.d.ts" />
+export type * from './types/manifest'
+export type * from './types/page'
+export type * from './types/service'
+export type * from './types/config'
+export type * from './types/capabilities'
+export type * from './types/places'
+export type * from './types/window-look/index'
+export type * from './types/sounds/index'
+export type * from './types/actions/index'
+export type { AcdeModules } from './types/modules'
