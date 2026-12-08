@@ -409,8 +409,15 @@ async function freePort(): Promise<number> {
 
 // ---------- 运行时解包 ----------
 
+// 运行时清单（fetch-runtime.py 写的 manifest.json）随解包存一份；升级后清单变了就重新解包，
+// 否则已经装过的用户会一直用旧 rootfs
+const MANIFEST = join(WEB_DIR, "runtime", "manifest.json")
+const STAMP = join(DATA, "runtime", "manifest.json")
+const readOr = (file: string) => (existsSync(file) ? readFileSync(file, "utf8") : "")
+
 async function ensureRuntime() {
-  if (pythonBin() && existsSync(join(RT, "usr/src/paperless/src/manage.py"))) return
+  const want = readOr(MANIFEST)
+  if (pythonBin() && existsSync(join(RT, "usr/src/paperless/src/manage.py")) && readOr(STAMP) === want) return
   if (!existsSync(ARCHIVE)) {
     throw new Error(
       `缺少运行时包：${ARCHIVE}。请先在项目目录运行 scripts/fetch-runtime.py 重新构建。`,
@@ -429,6 +436,7 @@ async function ensureRuntime() {
   if (code !== 0) throw new Error(`解包运行时失败（tar 退出码 ${code}）`)
   rmSync(RT, { recursive: true, force: true })
   renameSync(tmpDir, RT)
+  writeFileSync(STAMP, want)
   mark("runtime")
 }
 
