@@ -1,6 +1,6 @@
 {
   "name": "@acde/api",
-  "version": "1.2.3",
+  "version": "1.2.3-ces.7",
   "private": true,
   "description": "acde SDK: type declarations only (no JavaScript). Types of acde.config.jsonc, the package manifest, the services, the capabilities and the acde:* modules the runtime injects into a page.",
   "license": "AGPL-3.0-only",

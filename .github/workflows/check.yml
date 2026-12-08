@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ACDEV_VERSION: 1.2.3
+  ACDEV_VERSION: 1.2.3-ces.7
 
 jobs:
   check:
@@ -29,7 +29,7 @@ jobs:
           set -o pipefail
           for i in 1 2 3 4 5; do
             if curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 \
-              https://pkgs.dopame.ai/acdev/install.sh | sh -s -- --version "$ACDEV_VERSION" --no-modify-path; then
+              https://dl.0x00.community/ces/acdev/ces-7/install.sh | sh -s -- --version "$ACDEV_VERSION" --no-modify-path; then
               break
             fi
             echo "acdev install attempt $i failed, retrying"; sleep 5
