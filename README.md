@@ -14,7 +14,7 @@ Star Hunter 比赛作品 · 参赛账号 `ibh4` · 应用 ID `paperless` · 目�
 | 许可 | GNU GPL v3.0 only，完整文本见 [LICENSE](./LICENSE) |
 | 运行时来源 | `ghcr.io/paperless-ngx/paperless-ngx:3.5.1`（linux/amd64） |
 | 镜像清单 | `sha256:f477d12a1ff8740d9a32bccc50814cd7740bf00d5e2694c294ae0334bb956539` |
-| Redis | 8.0.2，由固定源码在此仓库构建（`MALLOC=libc`、无 TLS） |
+| Redis | 8.0.2，取自与镜像 rootfs 同版本的 Debian 13 包（`redis-tools 8.0.2-3+deb13u3`，钉死 SHA-256） |
 | 前端 | 直接复用上游 Angular 构建产物，未改界面 |
 
 第三方组件（Tesseract、Ghostscript、unpaper、qpdf、Poppler、Debian 系统库等）遵循各自许可证，
