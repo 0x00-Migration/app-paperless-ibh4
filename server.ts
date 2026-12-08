@@ -274,6 +274,8 @@ function baseEnv(): Record<string, string> {
     TMPDIR: TMP_DIR,
     LANG: "C.UTF-8",
     LC_ALL: "C.UTF-8",
+    // 随包 glibc 按编译期路径 /usr/lib/locale 找 C.UTF-8，宿主没有这个目录（如 NixOS）时 setlocale 失败
+    LOCPATH: join(RT, "usr/lib/locale"),
     PATH: `${join(DATA, "bin")}:${join(RT, "usr/local/bin")}:${join(RT, "usr/bin")}:${join(RT, "bin")}:/usr/local/bin:/usr/bin:/bin`,
     PYTHONHOME: join(RT, "usr/local"),
     PYTHONPATH: join(RT, "usr/src/paperless/src"),
